@@ -2,7 +2,7 @@
   "entities": {
     "UserProfile": {
       "title": "UserProfile",
-      "description": "Profil privat pengguna terautentikasi Google.",
+      "description": "Profil privat pengguna terautentikasi Google (PII terisolasi).",
       "type": "object",
       "properties": {
         "uid": {
@@ -43,9 +43,66 @@
       },
       "required": ["uid", "email", "displayName", "createdAt", "updatedAt"]
     },
+    "UserPreferences": {
+      "title": "UserPreferences",
+      "description": "Preferensi tampilan pribadi per pengguna yang tersinkron antar perangkat (PC & HP).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "UID pemilik preferensi.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "cardDensity": {
+          "type": "string",
+          "enum": ["small", "medium", "large"],
+          "description": "Densitas tampilan kartu grid."
+        },
+        "viewMode": {
+          "type": "string",
+          "enum": ["grid", "list", "sections", "orbit"],
+          "description": "Mode tata letak utama."
+        },
+        "theme": {
+          "type": "string",
+          "enum": ["light", "dark"],
+          "description": "Tema warna aplikasi."
+        },
+        "uiStyle": {
+          "type": "string",
+          "enum": ["claymorphism", "classic"],
+          "description": "Gaya desain antarmuka."
+        },
+        "sortBy": {
+          "type": "string",
+          "enum": ["clicks", "recent", "name"],
+          "description": "Urutan penyortiran daftar pintasan."
+        },
+        "jarvisIntroEnabled": {
+          "type": "boolean",
+          "description": "Status animasi pembuka J.A.R.V.I.S."
+        },
+        "jarvisAudioEnabled": {
+          "type": "boolean",
+          "description": "Status efek suara J.A.R.V.I.S."
+        },
+        "hudOverlayEnabled": {
+          "type": "boolean",
+          "description": "Status overlay HUD monitor sistem di pinggiran layar."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Waktu pembaruan terakhir."
+        }
+      },
+      "required": ["ownerId", "cardDensity", "viewMode", "theme", "uiStyle", "sortBy", "jarvisIntroEnabled", "jarvisAudioEnabled", "updatedAt"]
+    },
     "Workspace": {
       "title": "Workspace",
-      "description": "Ruang kerja dasbor OneStop Hub Engineering milik pengguna.",
+      "description": "Ruang kerja kolaboratif real-time OneStop Hub Engineering (bersama atau pribadi).",
       "type": "object",
       "properties": {
         "id": {
@@ -57,7 +114,7 @@
         },
         "ownerId": {
           "type": "string",
-          "description": "UID pemilik workspace.",
+          "description": "UID pembuat/pemilik utama workspace.",
           "minLength": 1,
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
@@ -67,6 +124,11 @@
           "description": "Nama workspace.",
           "minLength": 1,
           "maxLength": 100
+        },
+        "visibility": {
+          "type": "string",
+          "enum": ["shared", "private"],
+          "description": "Mode visibilitas ruang kerja (bersama tim atau pribadi)."
         },
         "createdAt": {
           "type": "string",
@@ -79,7 +141,94 @@
           "description": "Waktu diperbarui."
         }
       },
-      "required": ["id", "ownerId", "name", "createdAt", "updatedAt"]
+      "required": ["id", "ownerId", "name", "visibility", "createdAt", "updatedAt"]
+    },
+    "WorkspaceMember": {
+      "title": "WorkspaceMember",
+      "description": "Keanggotaan kolaborator di dalam workspace bersama (tanpa data PII email).",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "UID anggota.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Nama tampilan anggota.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "photoURL": {
+          "type": "string",
+          "description": "URL avatar profil.",
+          "maxLength": 500
+        },
+        "role": {
+          "type": "string",
+          "enum": ["owner", "editor", "member"],
+          "description": "Peran keanggotaan workspace."
+        },
+        "appRole": {
+          "type": "string",
+          "enum": ["viewer", "lead", "manager"],
+          "description": "Peran akses OneStop Hub yang aktif."
+        },
+        "joinedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Waktu bergabung."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Waktu pembaruan keanggotaan."
+        }
+      },
+      "required": ["uid", "displayName", "role", "appRole", "joinedAt", "updatedAt"]
+    },
+    "WorkspacePresence": {
+      "title": "WorkspacePresence",
+      "description": "Status kehadiran real-time pengguna yang sedang membuka workspace.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "UID pengguna aktif.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Nama tampilan pengguna aktif.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "photoURL": {
+          "type": "string",
+          "description": "URL avatar pengguna aktif.",
+          "maxLength": 500
+        },
+        "appRole": {
+          "type": "string",
+          "enum": ["viewer", "lead", "manager"],
+          "description": "Peran aktif pengguna."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["online", "away"],
+          "description": "Status aktif atau idle."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Heartbeat terakhir."
+        }
+      },
+      "required": ["uid", "displayName", "appRole", "status", "updatedAt"]
     },
     "ShortcutGroup": {
       "title": "ShortcutGroup",
@@ -95,7 +244,7 @@
         },
         "ownerId": {
           "type": "string",
-          "description": "UID pemilik grup.",
+          "description": "UID pembuat grup.",
           "minLength": 1,
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
@@ -126,6 +275,11 @@
           "type": "number",
           "description": "Urutan tampilan grup."
         },
+        "updatedByName": {
+          "type": "string",
+          "description": "Nama pengguna yang terakhir memperbarui.",
+          "maxLength": 80
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time",
@@ -153,7 +307,7 @@
         },
         "ownerId": {
           "type": "string",
-          "description": "UID pemilik pintasan.",
+          "description": "UID pembuat pintasan.",
           "minLength": 1,
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
@@ -219,6 +373,11 @@
           "description": "Daftar tag pintasan (maksimal 10).",
           "maxLength": 10
         },
+        "updatedByName": {
+          "type": "string",
+          "description": "Nama pengguna yang terakhir memperbarui.",
+          "maxLength": 80
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time",
@@ -234,12 +393,12 @@
     },
     "WorkspaceSettings": {
       "title": "WorkspaceSettings",
-      "description": "Preferensi tampilan dasbor, densitas kartu, Jarvis HUD, dan logo kustom.",
+      "description": "Konfigurasi logo kustom bersama dan preferensi workspace.",
       "type": "object",
       "properties": {
         "ownerId": {
           "type": "string",
-          "description": "UID pemilik pengaturan.",
+          "description": "UID pembuat konfigurasi.",
           "minLength": 1,
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
@@ -262,7 +421,7 @@
         "uiStyle": {
           "type": "string",
           "enum": ["claymorphism", "classic"],
-          "description": "Gaya desain antarmuka (Claymorphism 3D atau Klasik Minimalis)."
+          "description": "Gaya desain antarmuka."
         },
         "sortBy": {
           "type": "string",
@@ -287,6 +446,11 @@
           "enum": ["cover", "contain"],
           "description": "Proporsi bingkai foto logo."
         },
+        "updatedByName": {
+          "type": "string",
+          "description": "Nama pengguna yang terakhir memperbarui logo.",
+          "maxLength": 80
+        },
         "updatedAt": {
           "type": "string",
           "format": "date-time",
@@ -301,9 +465,21 @@
       "schema": { "$ref": "#/entities/UserProfile" },
       "description": "Data profil privat PII milik pengguna yang terautentikasi."
     },
+    "/users/{userId}/private/preferences": {
+      "schema": { "$ref": "#/entities/UserPreferences" },
+      "description": "Preferensi tampilan pribadi per pengguna antar perangkat."
+    },
     "/workspaces/{workspaceId}": {
       "schema": { "$ref": "#/entities/Workspace" },
-      "description": "Dokumen induk ruang kerja OneStop Hub Engineering milik pengguna."
+      "description": "Dokumen induk ruang kerja kolaboratif atau pribadi OneStop Hub Engineering."
+    },
+    "/workspaces/{workspaceId}/members/{memberId}": {
+      "schema": { "$ref": "#/entities/WorkspaceMember" },
+      "description": "Daftar anggota terverifikasi di dalam ruang kerja."
+    },
+    "/workspaces/{workspaceId}/presence/{memberId}": {
+      "schema": { "$ref": "#/entities/WorkspacePresence" },
+      "description": "Status kehadiran langsung pengguna yang aktif di ruang kerja."
     },
     "/workspaces/{workspaceId}/groups/{groupId}": {
       "schema": { "$ref": "#/entities/ShortcutGroup" },
@@ -315,7 +491,7 @@
     },
     "/workspaces/{workspaceId}/settings/config": {
       "schema": { "$ref": "#/entities/WorkspaceSettings" },
-      "description": "Konfigurasi tampilan, densitas kartu, Jarvis HUD, dan logo kustom workspace."
+      "description": "Konfigurasi logo kustom bersama dan metadata workspace."
     }
   }
 }

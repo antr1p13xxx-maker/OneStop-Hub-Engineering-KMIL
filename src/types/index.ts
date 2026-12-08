@@ -14,6 +14,7 @@ export interface ShortcutItem {
   clickCount: number;
   lastOpened?: number; // timestamp
   tags?: string[];
+  updatedByName?: string;
   createdAt: number;
 }
 
@@ -24,6 +25,25 @@ export interface ShortcutGroup {
   color: 'indigo' | 'blue' | 'emerald' | 'amber' | 'rose' | 'purple' | 'cyan' | 'slate';
   icon: string; // Lucide icon identifier
   order: number;
+  updatedByName?: string;
+}
+
+export type WorkspaceScopeMode = 'shared' | 'personal' | 'custom';
+
+export interface WorkspaceSummary {
+  id: string;
+  name: string;
+  visibility: 'shared' | 'private';
+  ownerId: string;
+}
+
+export interface WorkspacePresenceMember {
+  uid: string;
+  displayName: string;
+  photoURL?: string;
+  appRole: UserRole;
+  status: 'online' | 'away';
+  updatedAt: number;
 }
 
 export type ViewMode = 'grid' | 'list' | 'sections' | 'orbit';

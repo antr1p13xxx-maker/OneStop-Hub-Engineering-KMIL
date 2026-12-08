@@ -23,12 +23,31 @@ import {
   Trash2,
   Settings2,
   Layers,
+  Users,
+  Share2,
 } from 'lucide-react';
 import { onAuthStateChanged, User } from 'firebase/auth';
-import { ShortcutItem, ShortcutGroup, ViewMode, FilterType, ShortcutType, UserRole, CardDensity, CustomLogoConfig, UiStyle, SortOption } from './types';
+import {
+  ShortcutItem,
+  ShortcutGroup,
+  ViewMode,
+  FilterType,
+  ShortcutType,
+  UserRole,
+  CardDensity,
+  CustomLogoConfig,
+  UiStyle,
+  SortOption,
+  WorkspacePresenceMember,
+  WorkspaceSummary,
+} from './types';
 import {
   DEFAULT_GROUPS,
   DEFAULT_SHORTCUTS,
+  SHARED_WORKSPACE_ID,
+  getStoredActiveWorkspaceId,
+  saveStoredActiveWorkspaceId,
+  buildWorkspaceShareUrl,
   getStoredShortcuts,
   saveStoredShortcuts,
   getStoredGroups,
@@ -73,11 +92,17 @@ import {
   FIREBASE_UPGRADE_URL,
 } from './firebase';
 import {
-  syncUserProfileAndWorkspace,
+  syncUserProfile,
+  ensureWorkspaceAndMembership,
   bootstrapInitialWorkspaceData,
+  bootstrapUserPreferences,
   subscribeToGroups,
   subscribeToShortcuts,
   subscribeToSettings,
+  subscribeToUserPreferences,
+  subscribeToWorkspacePresence,
+  upsertWorkspacePresence,
+  removeWorkspacePresence,
   refreshWorkspaceFromServer,
   createShortcutInFirestore,
   updateShortcutInFirestore,
@@ -87,11 +112,14 @@ import {
   syncGroupsToFirestore,
   deleteGroupInFirestore,
   reassignShortcutsGroupInFirestore,
-  savePreferencesToFirestore,
+  saveUserPreferencesToFirestore,
   saveCustomLogoToFirestore,
   replaceWorkspaceDataInFirestore,
+  getActorDisplayName,
   formatFirestoreErrorForUser,
   SnapshotSyncMeta,
+  RemoteChangeSummary,
+  UserPreferencesPayload,
   WorkspacePreferencesPayload,
 } from './services/firestoreSync';
 import { launchShortcut } from './utils/pathHelper';
@@ -140,6 +168,7 @@ export default function App() {
   const selectedGroupFilterRef = React.useRef(selectedGroupFilter);
   const themeRef = useRef<'light' | 'dark'>(theme);
   const uiStyleRef = useRef<UiStyle>(uiStyle);
+  const currentRoleRef = useRef<UserRole>(currentRole);
 
   useEffect(() => {
     selectedGroupFilterRef.current = selectedGroupFilter;
@@ -153,10 +182,17 @@ export default function App() {
     uiStyleRef.current = uiStyle;
   }, [uiStyle]);
 
-  // Firebase Auth & Cloud Sync State
+  useEffect(() => {
+    currentRoleRef.current = currentRole;
+  }, [currentRole]);
+
+  // Firebase Auth, Multi-User Workspace & Cloud Sync State
   const isOnline = useOnlineStatus();
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [isAuthReady, setIsAuthReady] = useState<boolean>(false);
+  const [activeWorkspaceId, setActiveWorkspaceId] = useState<string>(() => getStoredActiveWorkspaceId());
+  const [activeWorkspaceSummary, setActiveWorkspaceSummary] = useState<WorkspaceSummary | null>(null);
+  const [presenceMembers, setPresenceMembers] = useState<WorkspacePresenceMember[]>([]);
   const [isSigningInGoogle, setIsSigningInGoogle] = useState<boolean>(false);
   const [isRefreshingCloud, setIsRefreshingCloud] = useState<boolean>(false);
   const [cloudSyncStatus, setCloudSyncStatus] = useState<CloudSyncStatus>('local');
@@ -166,10 +202,12 @@ export default function App() {
     groups: SnapshotSyncMeta;
     shortcuts: SnapshotSyncMeta;
     settings: SnapshotSyncMeta;
+    userPrefs: SnapshotSyncMeta;
   }>({
     groups: { fromCache: true, hasPendingWrites: false },
     shortcuts: { fromCache: true, hasPendingWrites: false },
-    settings: { fromCache: true, hasPendingWrites: false },
+    settings: { fromCache: false, hasPendingWrites: false },
+    userPrefs: { fromCache: false, hasPendingWrites: false },
   });
 
   // Modals
@@ -301,7 +339,45 @@ export default function App() {
     });
   }, [isOnline, firebaseUser, cloudError]);
 
-  // Attach real-time Firestore listeners once Firebase Auth is ready & signed in
+  // Helper to apply per-user UI preferences consistently from server/local snapshots
+  const applyUserPrefsState = useCallback((prefs: UserPreferencesPayload) => {
+    setCardDensity(prefs.cardDensity);
+    saveStoredCardDensity(prefs.cardDensity);
+
+    if (prefs.theme !== themeRef.current) {
+      themeRef.current = prefs.theme;
+      setTheme(prefs.theme);
+      saveStoredTheme(prefs.theme);
+      applyThemeWithTransition(prefs.theme);
+    }
+
+    if (prefs.uiStyle !== uiStyleRef.current) {
+      uiStyleRef.current = prefs.uiStyle;
+      setUiStyle(prefs.uiStyle);
+      saveStoredUiStyle(prefs.uiStyle);
+      applyUiStyleWithTransition(prefs.uiStyle);
+    }
+
+    setSortBy(prefs.sortBy);
+    saveStoredSortBy(prefs.sortBy);
+
+    setIsJarvisEnabled(prefs.jarvisIntroEnabled);
+    setJarvisIntroEnabled(prefs.jarvisIntroEnabled);
+
+    setIsJarvisAudio(prefs.jarvisAudioEnabled);
+    setJarvisAudioEnabled(prefs.jarvisAudioEnabled);
+
+    setIsHudOverlayVisible(prefs.hudOverlayEnabled);
+    setHudOverlayEnabled(prefs.hudOverlayEnabled);
+
+    setPreviousViewMode(prefs.viewMode);
+    saveStoredViewMode(prefs.viewMode);
+    if (selectedGroupFilterRef.current === 'all') {
+      setViewMode(prefs.viewMode);
+    }
+  }, []);
+
+  // Attach real-time Multi-User Firestore listeners once Firebase Auth is ready & signed in
   useEffect(() => {
     if (!isAuthReady || !firebaseUser) return;
 
@@ -309,15 +385,19 @@ export default function App() {
     let unsubGroups: (() => void) | undefined;
     let unsubShortcuts: (() => void) | undefined;
     let unsubSettings: (() => void) | undefined;
+    let unsubUserPrefs: (() => void) | undefined;
+    let unsubPresence: (() => void) | undefined;
+    let heartbeatTimer: number | undefined;
 
     snapshotMetaRef.current = {
       groups: { fromCache: true, hasPendingWrites: false },
       shortcuts: { fromCache: true, hasPendingWrites: false },
       settings: { fromCache: false, hasPendingWrites: false },
+      userPrefs: { fromCache: false, hasPendingWrites: false },
     };
 
     const applySnapshotMetaStatus = (
-      source: 'groups' | 'shortcuts' | 'settings',
+      source: 'groups' | 'shortcuts' | 'settings' | 'userPrefs',
       meta: SnapshotSyncMeta
     ) => {
       snapshotMetaRef.current[source] = meta;
@@ -345,6 +425,28 @@ export default function App() {
       setCloudSyncStatus('error');
     };
 
+    const announceRemoteChange = (kind: 'pintasan' | 'grup', change?: RemoteChangeSummary) => {
+      if (!change) return;
+      const hasStructuralChange = change.addedCount > 0 || change.removedCount > 0 || Boolean(change.actorName);
+      if (!hasStructuralChange) return;
+      const actor = change.actorName ? ` oleh ${change.actorName}` : '';
+      const actionLabel =
+        change.removedCount > 0 && change.addedCount === 0 && change.modifiedCount === 0
+          ? `menghapus ${kind}`
+          : change.addedCount > 0
+          ? `menambahkan ${kind}`
+          : `memperbarui ${kind}`;
+      showToast(
+        {
+          message: `Pembaruan Live${actor}`,
+          details: change.sampleTitle
+            ? `${change.sampleTitle} — ${actionLabel} secara real-time.`
+            : `Perubahan ${kind} disinkronkan secara real-time.`,
+        },
+        3600
+      );
+    };
+
     const startSync = async () => {
       try {
         setCloudError(null);
@@ -356,28 +458,45 @@ export default function App() {
           setCloudSyncStatus('offline');
         }
 
-        await syncUserProfileAndWorkspace(firebaseUser);
-        const migrated = await bootstrapInitialWorkspaceData(
+        const actorName = getActorDisplayName(firebaseUser);
+        await syncUserProfile(firebaseUser);
+        const { workspace } = await ensureWorkspaceAndMembership(
+          firebaseUser,
+          activeWorkspaceId,
+          currentRoleRef.current
+        );
+        if (cancelled) return;
+        setActiveWorkspaceSummary(workspace);
+
+        const personalPrefs = await bootstrapUserPreferences(firebaseUser.uid, {
+          cardDensity: getStoredCardDensity(),
+          viewMode: getStoredViewMode(),
+          theme: getStoredTheme(),
+          uiStyle: getStoredUiStyle(),
+          sortBy: getStoredSortBy(),
+          jarvisIntroEnabled: isJarvisIntroEnabled(),
+          jarvisAudioEnabled: isJarvisAudioEnabled(),
+          hudOverlayEnabled: isHudOverlayEnabled(),
+        });
+        if (cancelled) return;
+        applyUserPrefsState(personalPrefs);
+
+        const bootstrapStatus = await bootstrapInitialWorkspaceData(
           firebaseUser.uid,
+          activeWorkspaceId,
           getStoredGroups(),
           getStoredShortcuts(),
           {
-            cardDensity: getStoredCardDensity(),
-            viewMode: getStoredViewMode(),
-            theme: getStoredTheme(),
-            uiStyle: getStoredUiStyle(),
-            sortBy: getStoredSortBy(),
-            jarvisIntroEnabled: isJarvisIntroEnabled(),
-            jarvisAudioEnabled: isJarvisAudioEnabled(),
+            ...personalPrefs,
             customLogo: getStoredCustomLogo(),
-          }
+          },
+          actorName
         );
-
         if (cancelled) return;
 
         unsubGroups = subscribeToGroups(
-          firebaseUser.uid,
-          (cloudGroups, meta) => {
+          activeWorkspaceId,
+          (cloudGroups, meta, remoteChange) => {
             if (cancelled) return;
             setGroups(cloudGroups);
             saveStoredGroups(cloudGroups);
@@ -388,68 +507,74 @@ export default function App() {
               setSelectedGroupFilter('all');
             }
             applySnapshotMetaStatus('groups', meta);
+            announceRemoteChange('grup', remoteChange);
           },
           handleSyncErr
         );
 
         unsubShortcuts = subscribeToShortcuts(
-          firebaseUser.uid,
-          (cloudShortcuts, meta) => {
+          activeWorkspaceId,
+          (cloudShortcuts, meta, remoteChange) => {
             if (cancelled) return;
             setShortcuts(cloudShortcuts);
             saveStoredShortcuts(cloudShortcuts);
             applySnapshotMetaStatus('shortcuts', meta);
+            announceRemoteChange('pintasan', remoteChange);
           },
           handleSyncErr
         );
 
         unsubSettings = subscribeToSettings(
-          firebaseUser.uid,
+          activeWorkspaceId,
           (cloudSettings, meta) => {
             if (cancelled) return;
-            setCardDensity(cloudSettings.cardDensity);
-            saveStoredCardDensity(cloudSettings.cardDensity);
-
-            if (cloudSettings.theme !== themeRef.current) {
-              themeRef.current = cloudSettings.theme;
-              setTheme(cloudSettings.theme);
-              saveStoredTheme(cloudSettings.theme);
-              applyThemeWithTransition(cloudSettings.theme);
-            }
-
-            if (cloudSettings.uiStyle !== uiStyleRef.current) {
-              uiStyleRef.current = cloudSettings.uiStyle;
-              setUiStyle(cloudSettings.uiStyle);
-              saveStoredUiStyle(cloudSettings.uiStyle);
-              applyUiStyleWithTransition(cloudSettings.uiStyle);
-            }
-
-            setSortBy(cloudSettings.sortBy);
-            saveStoredSortBy(cloudSettings.sortBy);
-
-            setIsJarvisEnabled(cloudSettings.jarvisIntroEnabled);
-            setJarvisIntroEnabled(cloudSettings.jarvisIntroEnabled);
-
-            setIsJarvisAudio(cloudSettings.jarvisAudioEnabled);
-            setJarvisAudioEnabled(cloudSettings.jarvisAudioEnabled);
-
+            // Shared workspace branding logo updates across all users in real time;
+            // individual theme/layout/HUD preferences stay isolated per user!
             setCustomLogo(cloudSettings.customLogo);
             saveStoredCustomLogo(cloudSettings.customLogo);
-
-            setPreviousViewMode(cloudSettings.viewMode);
-            saveStoredViewMode(cloudSettings.viewMode);
-            if (selectedGroupFilterRef.current === 'all') {
-              setViewMode(cloudSettings.viewMode);
-            }
             applySnapshotMetaStatus('settings', meta);
           },
           handleSyncErr
         );
 
-        if (migrated) {
+        unsubUserPrefs = subscribeToUserPreferences(
+          firebaseUser.uid,
+          (cloudUserPrefs, meta) => {
+            if (cancelled) return;
+            applyUserPrefsState(cloudUserPrefs);
+            applySnapshotMetaStatus('userPrefs', meta);
+          },
+          handleSyncErr
+        );
+
+        unsubPresence = subscribeToWorkspacePresence(
+          activeWorkspaceId,
+          (members) => {
+            if (cancelled) return;
+            setPresenceMembers(members);
+          },
+          () => {
+            // Non-blocking presence listener error
+          }
+        );
+
+        void upsertWorkspacePresence(
+          firebaseUser,
+          activeWorkspaceId,
+          currentRoleRef.current,
+          typeof document !== 'undefined' && document.visibilityState === 'hidden' ? 'away' : 'online'
+        );
+
+        heartbeatTimer = window.setInterval(() => {
+          if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+            void upsertWorkspacePresence(firebaseUser, activeWorkspaceId, currentRoleRef.current, 'online');
+          }
+        }, 60000);
+
+        if (bootstrapStatus === 'migrated_legacy' || bootstrapStatus === 'seeded_local') {
           showToast({
-            message: 'Data Lokal Berhasil Diunggah ke Firebase Cloud ☁️',
-            details: `Workspace Anda kini tersimpan aman di Firestore (${firebaseUser.email}).`,
+            message: 'Workspace Tim Real-Time Disiapkan ☁️',
+            details: `Pintasan Anda kini aktif di "${workspace.name}" dan dapat diperbarui bersama secara live.`,
           });
         }
       } catch (err) {
@@ -457,15 +582,34 @@ export default function App() {
       }
     };
 
+    const handleVisibilityChange = () => {
+      if (cancelled || !firebaseUser) return;
+      const status = document.visibilityState === 'hidden' ? 'away' : 'online';
+      void upsertWorkspacePresence(firebaseUser, activeWorkspaceId, currentRoleRef.current, status);
+    };
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
+
     void startSync();
 
     return () => {
       cancelled = true;
+      if (heartbeatTimer !== undefined) {
+        window.clearInterval(heartbeatTimer);
+      }
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
       unsubGroups?.();
       unsubShortcuts?.();
       unsubSettings?.();
+      unsubUserPrefs?.();
+      unsubPresence?.();
+      void removeWorkspacePresence(firebaseUser.uid, activeWorkspaceId);
     };
-  }, [isAuthReady, firebaseUser, showToast]);
+  }, [isAuthReady, firebaseUser, activeWorkspaceId, applyUserPrefsState, showToast]);
 
   // Sync dynamic favicon with custom logo photo (restores default /icon.svg when cleared)
   useEffect(() => {
@@ -505,8 +649,21 @@ export default function App() {
     }
   }, []);
 
-  // Helper to get current preferences snapshot and persist to Firestore
-  const getCurrentPreferences = (
+  // Helper to get current per-user preferences and workspace branding fallback
+  const getCurrentUserPreferences = (
+    overrides: Partial<UserPreferencesPayload> = {}
+  ): UserPreferencesPayload => ({
+    cardDensity: overrides.cardDensity ?? cardDensity,
+    viewMode: overrides.viewMode ?? (selectedGroupFilter !== 'all' ? previousViewMode : viewMode),
+    theme: overrides.theme ?? theme,
+    uiStyle: overrides.uiStyle ?? uiStyle,
+    sortBy: overrides.sortBy ?? sortBy,
+    jarvisIntroEnabled: overrides.jarvisIntroEnabled ?? isJarvisEnabled,
+    jarvisAudioEnabled: overrides.jarvisAudioEnabled ?? isJarvisAudio,
+    hudOverlayEnabled: overrides.hudOverlayEnabled ?? isHudOverlayVisible,
+  });
+
+  const getCurrentWorkspacePreferences = (
     overrides: Partial<WorkspacePreferencesPayload> = {}
   ): WorkspacePreferencesPayload => ({
     cardDensity: overrides.cardDensity ?? cardDensity,
@@ -519,10 +676,10 @@ export default function App() {
     customLogo: overrides.customLogo !== undefined ? overrides.customLogo : customLogo,
   });
 
-  const persistCloudPreferences = (overrides: Partial<WorkspacePreferencesPayload> = {}) => {
+  const persistCloudPreferences = (overrides: Partial<UserPreferencesPayload> = {}) => {
     if (!firebaseUser) return;
     setCloudSyncStatus(isOnline ? 'syncing' : 'offline');
-    void savePreferencesToFirestore(firebaseUser.uid, getCurrentPreferences(overrides))
+    void saveUserPreferencesToFirestore(firebaseUser.uid, getCurrentUserPreferences(overrides))
       .then(() => {
         setCloudSyncStatus(navigator.onLine ? 'synced' : 'offline');
         setLastSyncedAt(Date.now());
@@ -534,6 +691,49 @@ export default function App() {
       });
   };
 
+  // Switch active collaborative workspace / room
+  const handleSwitchWorkspace = (nextWorkspaceId: string) => {
+    const cleaned = nextWorkspaceId.trim();
+    if (!cleaned || cleaned === activeWorkspaceId) return;
+    saveStoredActiveWorkspaceId(cleaned);
+    if (typeof window !== 'undefined') {
+      try {
+        const url = new URL(window.location.href);
+        if (cleaned === SHARED_WORKSPACE_ID) {
+          url.searchParams.delete('hub');
+        } else {
+          url.searchParams.set('hub', cleaned);
+        }
+        window.history.replaceState({}, '', url.toString());
+      } catch {
+        // Ignore history update error
+      }
+    }
+    setPresenceMembers([]);
+    setActiveWorkspaceSummary(null);
+    setSelectedGroupFilter('all');
+    setActiveWorkspaceId(cleaned);
+    showToast({
+      message:
+        firebaseUser && cleaned === firebaseUser.uid
+          ? 'Beralih ke Workspace Pribadi 🔒'
+          : cleaned === SHARED_WORKSPACE_ID
+          ? 'Beralih ke Workspace Tim Bersama 🌐'
+          : `Bergabung ke Room Tim "${cleaned}"`,
+      details: 'Memuat data real-time workspace dari Firebase Firestore...',
+    });
+  };
+
+  const handleCopyWorkspaceLink = (workspaceId: string) => {
+    const shareUrl = buildWorkspaceShareUrl(workspaceId);
+    void navigator.clipboard?.writeText(shareUrl).then(() => {
+      showToast({
+        message: 'Link Undangan Room Tim Disalin!',
+        details: shareUrl,
+      });
+    });
+  };
+
   // Google Sign-In / Sign-Out & Manual Cloud Sync
   const handleSignInGoogle = async () => {
     setIsSigningInGoogle(true);
@@ -543,7 +743,7 @@ export default function App() {
       if (user) {
         showToast({
           message: `Terhubung ke Google Firebase (${user.email})`,
-          details: 'Sinkronisasi real-time Firestore kini aktif untuk seluruh pintasan & pengaturan di PC dan HP.',
+          details: 'Sinkronisasi real-time multi-user Firestore kini aktif.',
         });
       }
     } catch (err) {
@@ -563,7 +763,12 @@ export default function App() {
 
   const handleSignOutGoogle = async () => {
     try {
+      if (firebaseUser) {
+        await removeWorkspacePresence(firebaseUser.uid, activeWorkspaceId);
+      }
       await signOutFirebase();
+      setPresenceMembers([]);
+      setActiveWorkspaceSummary(null);
       setCloudSyncStatus('local');
       setLastSyncedAt(null);
       showToast({
@@ -580,14 +785,21 @@ export default function App() {
     try {
       setCloudError(null);
       setCloudSyncStatus(isOnline ? 'syncing' : 'offline');
-      await replaceWorkspaceDataInFirestore(firebaseUser.uid, groups, shortcuts);
-      await savePreferencesToFirestore(firebaseUser.uid, getCurrentPreferences());
-      await saveCustomLogoToFirestore(firebaseUser.uid, customLogo, getCurrentPreferences());
+      const actorName = getActorDisplayName(firebaseUser);
+      await replaceWorkspaceDataInFirestore(firebaseUser.uid, activeWorkspaceId, groups, shortcuts, actorName);
+      await saveUserPreferencesToFirestore(firebaseUser.uid, getCurrentUserPreferences());
+      await saveCustomLogoToFirestore(
+        firebaseUser.uid,
+        activeWorkspaceId,
+        customLogo,
+        getCurrentWorkspacePreferences(),
+        actorName
+      );
       setCloudSyncStatus(navigator.onLine ? 'synced' : 'offline');
       setLastSyncedAt(Date.now());
       showToast({
         message: 'Sinkronisasi Paksa ke Firebase Berhasil ☁️',
-        details: `${shortcuts.length} pintasan dan ${groups.length} grup telah diperbarui di Firestore.`,
+        details: `${shortcuts.length} pintasan dan ${groups.length} grup telah diperbarui di workspace.`,
       });
     } catch (err) {
       setCloudError(formatFirestoreErrorForUser(err));
@@ -611,43 +823,18 @@ export default function App() {
         return;
       }
 
-      const fresh = await refreshWorkspaceFromServer(firebaseUser.uid);
+      const fresh = await refreshWorkspaceFromServer(firebaseUser.uid, activeWorkspaceId);
       setGroups(fresh.groups);
       saveStoredGroups(fresh.groups);
       setShortcuts(fresh.shortcuts);
       saveStoredShortcuts(fresh.shortcuts);
 
       if (fresh.settings) {
-        setCardDensity(fresh.settings.cardDensity);
-        saveStoredCardDensity(fresh.settings.cardDensity);
-
-        if (fresh.settings.theme !== themeRef.current) {
-          themeRef.current = fresh.settings.theme;
-          setTheme(fresh.settings.theme);
-          saveStoredTheme(fresh.settings.theme);
-          applyThemeWithTransition(fresh.settings.theme);
-        }
-
-        if (fresh.settings.uiStyle !== uiStyleRef.current) {
-          uiStyleRef.current = fresh.settings.uiStyle;
-          setUiStyle(fresh.settings.uiStyle);
-          saveStoredUiStyle(fresh.settings.uiStyle);
-          applyUiStyleWithTransition(fresh.settings.uiStyle);
-        }
-
-        setSortBy(fresh.settings.sortBy);
-        saveStoredSortBy(fresh.settings.sortBy);
-        setIsJarvisEnabled(fresh.settings.jarvisIntroEnabled);
-        setJarvisIntroEnabled(fresh.settings.jarvisIntroEnabled);
-        setIsJarvisAudio(fresh.settings.jarvisAudioEnabled);
-        setJarvisAudioEnabled(fresh.settings.jarvisAudioEnabled);
         setCustomLogo(fresh.settings.customLogo);
         saveStoredCustomLogo(fresh.settings.customLogo);
-        setPreviousViewMode(fresh.settings.viewMode);
-        saveStoredViewMode(fresh.settings.viewMode);
-        if (selectedGroupFilterRef.current === 'all') {
-          setViewMode(fresh.settings.viewMode);
-        }
+      }
+      if (fresh.userPrefs) {
+        applyUserPrefsState(fresh.userPrefs);
       }
 
       setCloudSyncStatus('synced');
@@ -712,6 +899,9 @@ export default function App() {
   const handleRoleChanged = (newRole: UserRole) => {
     setCurrentRole(newRole);
     saveStoredRole(newRole);
+    if (firebaseUser) {
+      void upsertWorkspacePresence(firebaseUser, activeWorkspaceId, newRole, 'online');
+    }
     showToast({
       message: `Peran berhasil diubah: ${ROLE_CONFIGS[newRole].name}`,
       details: ROLE_CONFIGS[newRole].description,
@@ -767,16 +957,23 @@ export default function App() {
   const handleToggleHudOverlay = (enabled: boolean) => {
     setIsHudOverlayVisible(enabled);
     setHudOverlayEnabled(enabled);
+    persistCloudPreferences({ hudOverlayEnabled: enabled });
   };
 
-  // Custom Logo Handler
+  // Custom Logo Handler (Shared across workspace collaborators)
   const handleSaveCustomLogo = (logo: CustomLogoConfig | null) => {
     try {
       saveStoredCustomLogo(logo);
       setCustomLogo(logo);
       if (firebaseUser) {
         setCloudSyncStatus(isOnline ? 'syncing' : 'offline');
-        void saveCustomLogoToFirestore(firebaseUser.uid, logo, getCurrentPreferences({ customLogo: logo }))
+        void saveCustomLogoToFirestore(
+          firebaseUser.uid,
+          activeWorkspaceId,
+          logo,
+          getCurrentWorkspacePreferences({ customLogo: logo }),
+          getActorDisplayName(firebaseUser)
+        )
           .then(() => {
             setCloudSyncStatus(navigator.onLine ? 'synced' : 'offline');
             setLastSyncedAt(Date.now());
@@ -841,7 +1038,13 @@ export default function App() {
     saveStoredGroups(newGroups);
     if (firebaseUser) {
       setCloudSyncStatus(isOnline ? 'syncing' : 'offline');
-      void syncGroupsToFirestore(firebaseUser.uid, prevGroups, newGroups)
+      void syncGroupsToFirestore(
+        firebaseUser.uid,
+        activeWorkspaceId,
+        prevGroups,
+        newGroups,
+        getActorDisplayName(firebaseUser)
+      )
         .then(() => {
           setCloudSyncStatus(navigator.onLine ? 'synced' : 'offline');
           setLastSyncedAt(Date.now());
@@ -867,7 +1070,7 @@ export default function App() {
       });
 
       if (firebaseUser) {
-        void recordShortcutLaunchInFirestore(firebaseUser.uid, shortcut.id, nextClicks, openedAt)
+        void recordShortcutLaunchInFirestore(activeWorkspaceId, shortcut.id, openedAt)
           .then(() => {
             setLastSyncedAt(Date.now());
           })
@@ -902,7 +1105,7 @@ export default function App() {
         );
       }
     },
-    [firebaseUser, showToast]
+    [firebaseUser, activeWorkspaceId, showToast]
   );
 
   // Open edit shortcut modal
@@ -915,6 +1118,7 @@ export default function App() {
   const handleSaveShortcut = (
     data: Partial<ShortcutItem> & { title: string; url: string; groupId: string }
   ) => {
+    const actorName = getActorDisplayName(firebaseUser);
     if (data.id) {
       const target = shortcuts.find((s) => s.id === data.id);
       if (!target) return;
@@ -928,13 +1132,14 @@ export default function App() {
         iconType: data.iconType || target.iconType,
         iconValue: data.iconValue || target.iconValue,
         isPinned: data.isPinned !== undefined ? data.isPinned : target.isPinned,
+        updatedByName: actorName,
       };
       const updated = shortcuts.map((s) => (s.id === data.id ? editedItem : s));
       setShortcuts(updated);
       saveStoredShortcuts(updated);
       if (firebaseUser) {
         setCloudSyncStatus(isOnline ? 'syncing' : 'offline');
-        void updateShortcutInFirestore(firebaseUser.uid, editedItem)
+        void updateShortcutInFirestore(firebaseUser.uid, activeWorkspaceId, editedItem, actorName)
           .then(() => {
             setCloudSyncStatus(navigator.onLine ? 'synced' : 'offline');
             setLastSyncedAt(Date.now());
@@ -956,6 +1161,7 @@ export default function App() {
         iconValue: data.iconValue || 'Globe',
         isPinned: !!data.isPinned,
         clickCount: 0,
+        updatedByName: actorName,
         createdAt: Date.now(),
       };
       const updated = [newShortcut, ...shortcuts];
@@ -963,7 +1169,7 @@ export default function App() {
       saveStoredShortcuts(updated);
       if (firebaseUser) {
         setCloudSyncStatus(isOnline ? 'syncing' : 'offline');
-        void createShortcutInFirestore(firebaseUser.uid, newShortcut)
+        void createShortcutInFirestore(firebaseUser.uid, activeWorkspaceId, newShortcut, actorName)
           .then(() => {
             setCloudSyncStatus(navigator.onLine ? 'synced' : 'offline');
             setLastSyncedAt(Date.now());
@@ -986,7 +1192,7 @@ export default function App() {
       });
       if (firebaseUser) {
         setCloudSyncStatus(isOnline ? 'syncing' : 'offline');
-        void deleteShortcutFromFirestore(firebaseUser.uid, id)
+        void deleteShortcutFromFirestore(activeWorkspaceId, id)
           .then(() => {
             setCloudSyncStatus(navigator.onLine ? 'synced' : 'offline');
             setLastSyncedAt(Date.now());
@@ -997,7 +1203,7 @@ export default function App() {
           });
       }
     },
-    [firebaseUser, isOnline]
+    [firebaseUser, activeWorkspaceId, isOnline]
   );
 
   // Toggle Pin
@@ -1013,7 +1219,12 @@ export default function App() {
       });
       if (firebaseUser) {
         setCloudSyncStatus(isOnline ? 'syncing' : 'offline');
-        void toggleShortcutPinInFirestore(firebaseUser.uid, shortcut.id, nextPinned)
+        void toggleShortcutPinInFirestore(
+          activeWorkspaceId,
+          shortcut.id,
+          nextPinned,
+          getActorDisplayName(firebaseUser)
+        )
           .then(() => {
             setCloudSyncStatus(navigator.onLine ? 'synced' : 'offline');
             setLastSyncedAt(Date.now());
@@ -1024,17 +1235,19 @@ export default function App() {
           });
       }
     },
-    [firebaseUser, isOnline]
+    [firebaseUser, activeWorkspaceId, isOnline]
   );
 
   // Duplicate shortcut
   const handleDuplicate = useCallback(
     (shortcut: ShortcutItem) => {
+      const actorName = getActorDisplayName(firebaseUser);
       const duplicated: ShortcutItem = {
         ...shortcut,
         id: `sc-${Date.now()}`,
         title: `${shortcut.title} (Salinan)`,
         clickCount: 0,
+        updatedByName: actorName,
         createdAt: Date.now(),
       };
       setShortcuts((prev) => {
@@ -1044,7 +1257,7 @@ export default function App() {
       });
       if (firebaseUser) {
         setCloudSyncStatus(isOnline ? 'syncing' : 'offline');
-        void createShortcutInFirestore(firebaseUser.uid, duplicated)
+        void createShortcutInFirestore(firebaseUser.uid, activeWorkspaceId, duplicated, actorName)
           .then(() => {
             setCloudSyncStatus(navigator.onLine ? 'synced' : 'offline');
             setLastSyncedAt(Date.now());
@@ -1055,7 +1268,7 @@ export default function App() {
           });
       }
     },
-    [firebaseUser, isOnline]
+    [firebaseUser, activeWorkspaceId, isOnline]
   );
 
   // Reassign shortcuts when group is deleted
@@ -1068,7 +1281,12 @@ export default function App() {
     saveStoredShortcuts(updated);
     if (firebaseUser && affectedIds.length > 0) {
       setCloudSyncStatus(isOnline ? 'syncing' : 'offline');
-      void reassignShortcutsGroupInFirestore(firebaseUser.uid, affectedIds, toGroupId)
+      void reassignShortcutsGroupInFirestore(
+        activeWorkspaceId,
+        affectedIds,
+        toGroupId,
+        getActorDisplayName(firebaseUser)
+      )
         .then(() => {
           setCloudSyncStatus(navigator.onLine ? 'synced' : 'offline');
           setLastSyncedAt(Date.now());
@@ -1127,11 +1345,12 @@ export default function App() {
     if (firebaseUser) {
       setCloudSyncStatus(isOnline ? 'syncing' : 'offline');
       void deleteGroupInFirestore(
-        firebaseUser.uid,
+        activeWorkspaceId,
         groupId,
         options.mode,
         affectedIds,
-        targetGroupId
+        targetGroupId,
+        getActorDisplayName(firebaseUser)
       )
         .then(() => {
           setCloudSyncStatus(navigator.onLine ? 'synced' : 'offline');
@@ -1169,7 +1388,13 @@ export default function App() {
     setGroups(freshGroups);
     if (firebaseUser) {
       setCloudSyncStatus(isOnline ? 'syncing' : 'offline');
-      void replaceWorkspaceDataInFirestore(firebaseUser.uid, DEFAULT_GROUPS, DEFAULT_SHORTCUTS)
+      void replaceWorkspaceDataInFirestore(
+        firebaseUser.uid,
+        activeWorkspaceId,
+        DEFAULT_GROUPS,
+        DEFAULT_SHORTCUTS,
+        getActorDisplayName(firebaseUser)
+      )
         .then(() => {
           setCloudSyncStatus(navigator.onLine ? 'synced' : 'offline');
           setLastSyncedAt(Date.now());
@@ -1291,6 +1516,8 @@ export default function App() {
         activeFilterGroup={selectedGroupFilter}
         firebaseUser={firebaseUser}
         cloudSyncStatus={cloudSyncStatus}
+        activeWorkspaceId={activeWorkspaceId}
+        presenceMembers={presenceMembers}
         isSigningInGoogle={isSigningInGoogle}
         onSignInGoogle={handleSignInGoogle}
         onOpenCloudSettings={() => {
@@ -1335,7 +1562,7 @@ export default function App() {
           </div>
         )}
 
-        {/* Live Cloud Firebase Status Bar (visible on desktop & mobile, zero overlap) */}
+        {/* Live Cloud Multi-User Firebase Status Bar */}
         <div
           className={`rounded-xl px-3.5 py-2.5 border flex flex-wrap items-center justify-between gap-2.5 text-xs clay-surface transition-colors ${
             firebaseUser
@@ -1377,11 +1604,33 @@ export default function App() {
                       ? 'Menghubungkan Live Cloud Firebase...'
                       : cloudSyncStatus === 'syncing' || isRefreshingCloud
                       ? 'Menyinkronkan ke Firebase...'
-                      : 'Live Cloud Firebase Aktif'}
+                      : activeWorkspaceId === firebaseUser.uid
+                      ? 'Live Cloud Pribadi Aktif'
+                      : 'Live Kolaborasi Tim Aktif'}
                   </span>
-                  <span className="text-neutral-600 dark:text-neutral-400 truncate max-w-[220px] sm:max-w-none">
-                    {firebaseUser.email}
+                  <span className="px-1.5 py-0.5 rounded bg-white/80 dark:bg-neutral-800/80 border border-neutral-200/80 dark:border-neutral-700 text-[11px] font-medium text-indigo-700 dark:text-indigo-300">
+                    {activeWorkspaceSummary?.name ||
+                      (activeWorkspaceId === firebaseUser.uid
+                        ? 'Workspace Pribadi'
+                        : activeWorkspaceId === SHARED_WORKSPACE_ID
+                        ? 'Tim Bersama'
+                        : `Room: ${activeWorkspaceId}`)}
                   </span>
+                  {presenceMembers.length > 0 && activeWorkspaceId !== firebaseUser.uid && (
+                    <span className="inline-flex items-center gap-1 text-[11px] text-emerald-700 dark:text-emerald-300 font-medium">
+                      <Users className="w-3 h-3" />
+                      <span>
+                        {presenceMembers.length} online
+                        {presenceMembers.length > 1
+                          ? ` (${presenceMembers
+                              .filter((m) => m.uid !== firebaseUser.uid)
+                              .slice(0, 2)
+                              .map((m) => m.displayName.split(' ')[0])
+                              .join(', ')})`
+                          : ''}
+                      </span>
+                    </span>
+                  )}
                   {lastSyncedAt && (
                     <span className="text-[11px] font-mono text-neutral-500 dark:text-neutral-400 whitespace-nowrap">
                       · {new Date(lastSyncedAt).toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' })}
@@ -1394,16 +1643,27 @@ export default function App() {
                     Penyimpanan Lokal Browser
                   </span>
                   <span className="text-neutral-500 dark:text-neutral-400">
-                    Hubungkan Google untuk sinkronisasi Live Cloud Firebase antar PC &amp; HP.
+                    Hubungkan Google untuk kolaborasi &amp; sinkronisasi real-time antar berbagai pengguna.
                   </span>
                 </div>
               )}
             </div>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
             {firebaseUser ? (
               <>
+                {activeWorkspaceId !== firebaseUser.uid && (
+                  <button
+                    type="button"
+                    onClick={() => handleCopyWorkspaceLink(activeWorkspaceId)}
+                    title="Salin link room agar rekan tim otomatis bergabung di workspace yang sama"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-indigo-50 dark:bg-indigo-950/50 border border-indigo-200 dark:border-indigo-800/60 hover:bg-indigo-100 dark:hover:bg-indigo-900/50 text-indigo-700 dark:text-indigo-300 font-semibold transition-colors cursor-pointer clay-btn-soft whitespace-nowrap"
+                  >
+                    <Share2 className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">Salin Link Tim</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   disabled={isRefreshingCloud || cloudSyncStatus === 'syncing'}
@@ -2114,7 +2374,13 @@ export default function App() {
           setGroups(restoredGroups);
           if (firebaseUser) {
             setCloudSyncStatus(isOnline ? 'syncing' : 'offline');
-            void replaceWorkspaceDataInFirestore(firebaseUser.uid, restoredGroups, restoredShortcuts)
+            void replaceWorkspaceDataInFirestore(
+              firebaseUser.uid,
+              activeWorkspaceId,
+              restoredGroups,
+              restoredShortcuts,
+              getActorDisplayName(firebaseUser)
+            )
               .then(() => {
                 setCloudSyncStatus(navigator.onLine ? 'synced' : 'offline');
                 setLastSyncedAt(Date.now());
@@ -2189,6 +2455,11 @@ export default function App() {
         onSignOutGoogle={handleSignOutGoogle}
         onSyncLocalToCloud={handleSyncLocalToCloud}
         onRefreshFromCloud={handleRefreshFromCloud}
+        activeWorkspaceId={activeWorkspaceId}
+        activeWorkspaceSummary={activeWorkspaceSummary}
+        presenceMembers={presenceMembers}
+        onSwitchWorkspace={handleSwitchWorkspace}
+        onCopyWorkspaceLink={handleCopyWorkspaceLink}
         onAppInstalled={handleAppInstalled}
       />
 

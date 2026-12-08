@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
-import { UserRole, CustomLogoConfig } from '../types';
+import { UserRole, CustomLogoConfig, WorkspacePresenceMember } from '../types';
 import { ROLE_CONFIGS } from '../services/auth';
+import { SHARED_WORKSPACE_ID } from '../services/storage';
 import {
   Layers,
   Plus,
@@ -21,6 +22,7 @@ import {
   CloudOff,
   CloudAlert,
   RefreshCw,
+  Users,
 } from 'lucide-react';
 import { User } from 'firebase/auth';
 import { PWAInstallButton } from './PWAInstallButton';
@@ -46,6 +48,8 @@ interface HeaderProps {
   activeFilterGroup: string;
   firebaseUser?: User | null;
   cloudSyncStatus?: CloudSyncStatus;
+  activeWorkspaceId?: string;
+  presenceMembers?: WorkspacePresenceMember[];
   isSigningInGoogle?: boolean;
   onSignInGoogle?: () => void;
   onOpenCloudSettings?: () => void;
@@ -71,6 +75,8 @@ export const Header: React.FC<HeaderProps> = ({
   activeFilterGroup,
   firebaseUser,
   cloudSyncStatus = 'local',
+  activeWorkspaceId = SHARED_WORKSPACE_ID,
+  presenceMembers = [],
   isSigningInGoogle = false,
   onSignInGoogle,
   onOpenCloudSettings,
@@ -84,6 +90,7 @@ export const Header: React.FC<HeaderProps> = ({
   }, [customLogo?.src]);
 
   const hasValidLogo = Boolean(customLogo?.src && !logoImgError);
+  const isPersonalSpace = Boolean(firebaseUser && activeWorkspaceId === firebaseUser.uid);
 
   return (
     <header className="sticky top-0 z-30 bg-white/90 dark:bg-neutral-900/90 backdrop-blur-md border-b border-neutral-200 dark:border-neutral-800 clay-header transition-colors">
@@ -214,6 +221,41 @@ export const Header: React.FC<HeaderProps> = ({
               </span>
             </button>
 
+            {/* Live Collaborators Indicator (Multi-User Real-Time) */}
+            {firebaseUser && !isPersonalSpace && presenceMembers.length > 0 && (
+              <button
+                type="button"
+                onClick={onOpenCloudSettings || onOpenSettings}
+                title={`${presenceMembers.length} pengguna sedang aktif di workspace ini. Klik untuk kelola room & kolaborator.`}
+                className="hidden sm:inline-flex items-center gap-1.5 px-2 py-1 rounded-lg border border-indigo-200/80 dark:border-indigo-800/60 bg-indigo-50/70 dark:bg-indigo-950/35 text-indigo-700 dark:text-indigo-300 text-xs font-semibold hover:bg-indigo-100 dark:hover:bg-indigo-900/50 transition-colors whitespace-nowrap shrink-0 clay-btn-soft"
+              >
+                <span className="flex -space-x-1.5 items-center">
+                  {presenceMembers.slice(0, 3).map((member) =>
+                    member.photoURL ? (
+                      <img
+                        key={member.uid}
+                        src={member.photoURL}
+                        alt={member.displayName}
+                        className="w-4 h-4 rounded-full ring-1 ring-white dark:ring-neutral-900 object-cover"
+                      />
+                    ) : (
+                      <span
+                        key={member.uid}
+                        className="w-4 h-4 rounded-full ring-1 ring-white dark:ring-neutral-900 bg-indigo-600 text-white text-[9px] font-bold flex items-center justify-center"
+                      >
+                        {member.displayName[0]?.toUpperCase() || 'U'}
+                      </span>
+                    )
+                  )}
+                </span>
+                <span className="inline-flex items-center gap-1 tabular-nums">
+                  <Users className="w-3 h-3 hidden md:inline text-indigo-500 dark:text-indigo-400" />
+                  <span>{presenceMembers.length}</span>
+                  <span className="hidden lg:inline">Live</span>
+                </span>
+              </button>
+            )}
+
             {/* Firebase Cloud / Google Account Button */}
             {firebaseUser ? (
               <button
@@ -226,7 +268,7 @@ export const Header: React.FC<HeaderProps> = ({
                     ? `Sinkronisasi Firebase perlu perhatian (${firebaseUser.email || 'Google'})`
                     : cloudSyncStatus === 'connecting' || cloudSyncStatus === 'syncing'
                     ? `Menyinkronkan data live dengan Firebase Cloud...`
-                    : `Live Cloud Firebase Aktif (${firebaseUser.email || 'Google'})`
+                    : `Live Cloud Multi-User Aktif (${isPersonalSpace ? 'Workspace Pribadi' : activeWorkspaceId})`
                 }
                 className={`inline-flex items-center gap-1.5 px-2 sm:px-2.5 py-1.5 rounded-lg border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 clay-btn-soft ${
                   cloudSyncStatus === 'error'
@@ -259,7 +301,9 @@ export const Header: React.FC<HeaderProps> = ({
                     ? 'Menghubungkan...'
                     : cloudSyncStatus === 'syncing'
                     ? 'Menyinkron...'
-                    : 'Live Cloud'}
+                    : isPersonalSpace
+                    ? 'Cloud Pribadi'
+                    : 'Live Tim'}
                 </span>
               </button>
             ) : onSignInGoogle ? (
@@ -267,7 +311,7 @@ export const Header: React.FC<HeaderProps> = ({
                 type="button"
                 onClick={onSignInGoogle}
                 disabled={isSigningInGoogle}
-                title="Masuk dengan Google untuk mengaktifkan Live Cloud Firebase antar PC & HP"
+                title="Masuk dengan Google untuk mengaktifkan Live Cloud Multi-User"
                 className="inline-flex items-center gap-1.5 px-2 sm:px-2.5 py-1.5 rounded-lg border border-indigo-200/80 dark:border-indigo-800/60 bg-indigo-50/70 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 text-xs font-semibold hover:bg-indigo-100 dark:hover:bg-indigo-900/50 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 clay-btn-soft"
               >
                 <Cloud className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />

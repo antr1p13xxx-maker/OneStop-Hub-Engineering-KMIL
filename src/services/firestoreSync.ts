@@ -8,6 +8,7 @@ import {
   getDocFromServer,
   getDocs,
   getDocsFromServer,
+  increment,
   limit,
   onSnapshot,
   query,
@@ -16,7 +17,6 @@ import {
   Timestamp,
   Unsubscribe,
   updateDoc,
-  where,
   writeBatch,
 } from 'firebase/firestore';
 import { auth, db } from '../firebase';
@@ -27,8 +27,12 @@ import {
   ShortcutItem,
   SortOption,
   UiStyle,
+  UserRole,
   ViewMode,
+  WorkspacePresenceMember,
+  WorkspaceSummary,
 } from '../types';
+import { SHARED_WORKSPACE_ID } from './storage';
 
 export enum OperationType {
   CREATE = 'create',
@@ -113,6 +117,14 @@ export interface SnapshotSyncMeta {
   hasPendingWrites: boolean;
 }
 
+export interface RemoteChangeSummary {
+  addedCount: number;
+  modifiedCount: number;
+  removedCount: number;
+  actorName?: string;
+  sampleTitle?: string;
+}
+
 export function isNotFoundError(error: unknown): boolean {
   const code = (error as { code?: string })?.code?.toLowerCase() || '';
   const msg = error instanceof Error ? error.message.toLowerCase() : String(error || '').toLowerCase();
@@ -191,7 +203,7 @@ export function formatFirestoreErrorForUser(error: unknown): {
   ) {
     return {
       message:
-        'Izin akses Firestore ditolak. Pastikan Anda masuk dengan akun Google yang memiliki email terverifikasi.',
+        'Izin akses Firestore ditolak. Pastikan Anda masuk dengan akun Google yang memiliki email terverifikasi atau workspace tidak bersifat pribadi milik pengguna lain.',
       isQuota: false,
       code: 'permission-denied',
     };
@@ -267,6 +279,19 @@ function clampString(value: string, maxLength: number, fallback = ''): string {
   return trimmed.slice(0, maxLength);
 }
 
+export function getActorDisplayName(user: User | null | undefined): string {
+  if (!user) return 'Engineer';
+  const rawName = (user.displayName || '').trim();
+  if (rawName && !rawName.includes('@')) {
+    return clampString(rawName, 80, 'Engineer');
+  }
+  if (user.email) {
+    const emailPrefix = user.email.split('@')[0] || 'Engineer';
+    return clampString(emailPrefix, 80, 'Engineer');
+  }
+  return 'Engineer';
+}
+
 function sanitizeTags(tags?: string[]): string[] | undefined {
   if (!Array.isArray(tags) || tags.length === 0) return undefined;
   const cleaned = tags
@@ -305,13 +330,23 @@ export interface WorkspacePreferencesPayload {
   customLogo: CustomLogoConfig | null;
 }
 
+export interface UserPreferencesPayload {
+  cardDensity: CardDensity;
+  viewMode: ViewMode;
+  theme: 'light' | 'dark';
+  uiStyle: UiStyle;
+  sortBy: SortOption;
+  jarvisIntroEnabled: boolean;
+  jarvisAudioEnabled: boolean;
+  hudOverlayEnabled: boolean;
+}
+
 // ============================================================================
-// User Profile & Workspace Bootstrapping
+// Private Profile, Per-User UI Preferences & Shared Workspace Membership
 // ============================================================================
-export async function syncUserProfileAndWorkspace(user: User): Promise<void> {
+export async function syncUserProfile(user: User): Promise<void> {
   const uid = sanitizeId(user.uid, 'user');
   const profilePath = `users/${uid}/private/profile`;
-  const workspacePath = `workspaces/${uid}`;
 
   const email = clampString(user.email || `${uid}@google.user`, 254, `${uid}@google.user`);
   const displayName = clampString(user.displayName || email.split('@')[0] || 'Engineer', 120, 'Engineer');
@@ -348,25 +383,176 @@ export async function syncUserProfileAndWorkspace(user: User): Promise<void> {
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, profilePath);
   }
+}
+
+export async function ensureWorkspaceAndMembership(
+  user: User,
+  workspaceId: string,
+  appRole: UserRole
+): Promise<{ workspace: WorkspaceSummary; isNewWorkspace: boolean }> {
+  const uid = sanitizeId(user.uid, 'user');
+  const wsId = sanitizeId(workspaceId || SHARED_WORKSPACE_ID, SHARED_WORKSPACE_ID);
+  const workspacePath = `workspaces/${wsId}`;
+  const memberPath = `workspaces/${wsId}/members/${uid}`;
+
+  const displayName = getActorDisplayName(user);
+  const photoURL = user.photoURL ? clampString(user.photoURL, 500) : '';
+  const isPersonal = wsId === uid;
 
   try {
-    const workspaceRef = doc(db, 'workspaces', uid);
+    const workspaceRef = doc(db, 'workspaces', wsId);
+    const memberRef = doc(db, 'workspaces', wsId, 'members', uid);
     const workspaceSnap = await getDoc(workspaceRef);
+
     if (!workspaceSnap.exists()) {
-      await setDoc(workspaceRef, {
-        id: uid,
+      const wsName = isPersonal
+        ? 'Workspace Pribadi'
+        : wsId === SHARED_WORKSPACE_ID
+        ? 'OneStop Hub Tim Bersama'
+        : `Room Tim: ${wsId}`;
+      const visibility: 'shared' | 'private' = isPersonal ? 'private' : 'shared';
+
+      const batch = writeBatch(db);
+      batch.set(workspaceRef, {
+        id: wsId,
         ownerId: uid,
-        name: 'OneStop Hub Engineering',
+        name: clampString(wsName, 100, 'OneStop Hub Engineering'),
+        visibility,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
+
+      const memberPayload: Record<string, unknown> = {
+        uid,
+        displayName,
+        role: 'owner',
+        appRole,
+        joinedAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      if (photoURL) {
+        memberPayload.photoURL = photoURL;
+      }
+      batch.set(memberRef, memberPayload);
+      await batch.commit();
+
+      return {
+        workspace: { id: wsId, name: wsName, visibility, ownerId: uid },
+        isNewWorkspace: true,
+      };
     }
+
+    const wsData = workspaceSnap.data() as Record<string, unknown>;
+    const visibility: 'shared' | 'private' = wsData.visibility === 'private' ? 'private' : 'shared';
+    const ownerId = String(wsData.ownerId || uid);
+    const wsName = String(wsData.name || 'OneStop Hub Engineering');
+
+    if (visibility === 'private' && ownerId !== uid) {
+      throw new Error(
+        'Workspace ini bersifat pribadi milik pengguna lain. Beralihlah ke Workspace Tim Bersama atau buat Room Tim baru.'
+      );
+    }
+
+    const memberSnap = await getDoc(memberRef);
+    if (!memberSnap.exists()) {
+      const memberPayload: Record<string, unknown> = {
+        uid,
+        displayName,
+        role: ownerId === uid ? 'owner' : 'member',
+        appRole,
+        joinedAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      if (photoURL) {
+        memberPayload.photoURL = photoURL;
+      }
+      await setDoc(memberRef, memberPayload);
+    } else {
+      const updateMemberPayload: Record<string, unknown> = {
+        displayName,
+        appRole,
+        updatedAt: serverTimestamp(),
+      };
+      if (photoURL) {
+        updateMemberPayload.photoURL = photoURL;
+      } else {
+        updateMemberPayload.photoURL = deleteField();
+      }
+      await updateDoc(memberRef, updateMemberPayload);
+    }
+
+    return {
+      workspace: { id: wsId, name: wsName, visibility, ownerId },
+      isNewWorkspace: false,
+    };
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, workspacePath);
+    if (error instanceof Error && error.message.includes('Workspace ini bersifat pribadi')) {
+      throw error;
+    }
+    handleFirestoreError(error, OperationType.WRITE, memberPath || workspacePath);
   }
 }
 
-function buildGroupCreateDoc(uid: string, group: ShortcutGroup, index: number) {
+export async function bootstrapUserPreferences(
+  userId: string,
+  localPrefs: UserPreferencesPayload
+): Promise<UserPreferencesPayload> {
+  const uid = sanitizeId(userId, 'user');
+  const prefsPath = `users/${uid}/private/preferences`;
+  const prefsRef = doc(db, 'users', uid, 'private', 'preferences');
+
+  try {
+    const snap = await getDoc(prefsRef);
+    if (snap.exists()) {
+      return parseUserPreferencesDoc(snap.data() as Record<string, unknown>);
+    }
+
+    // Check legacy workspace settings/{uid} for seamless upgrade if present
+    let seed = localPrefs;
+    try {
+      const legacySettingsSnap = await getDoc(doc(db, 'workspaces', uid, 'settings', 'config'));
+      if (legacySettingsSnap.exists()) {
+        const legacy = parseSettingsDoc(legacySettingsSnap.data() as Record<string, unknown>);
+        seed = {
+          cardDensity: legacy.cardDensity,
+          viewMode: legacy.viewMode,
+          theme: legacy.theme,
+          uiStyle: legacy.uiStyle,
+          sortBy: legacy.sortBy,
+          jarvisIntroEnabled: legacy.jarvisIntroEnabled,
+          jarvisAudioEnabled: legacy.jarvisAudioEnabled,
+          hudOverlayEnabled: localPrefs.hudOverlayEnabled,
+        };
+      }
+    } catch {
+      // Legacy doc might not exist; fallback to localPrefs
+    }
+
+    await setDoc(prefsRef, {
+      ownerId: uid,
+      cardDensity: seed.cardDensity,
+      viewMode: seed.viewMode,
+      theme: seed.theme,
+      uiStyle: seed.uiStyle === 'classic' ? 'classic' : 'claymorphism',
+      sortBy: seed.sortBy === 'recent' || seed.sortBy === 'name' ? seed.sortBy : 'clicks',
+      jarvisIntroEnabled: Boolean(seed.jarvisIntroEnabled),
+      jarvisAudioEnabled: Boolean(seed.jarvisAudioEnabled),
+      hudOverlayEnabled: Boolean(seed.hudOverlayEnabled),
+      updatedAt: serverTimestamp(),
+    });
+
+    return seed;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, prefsPath);
+  }
+}
+
+function buildGroupCreateDoc(
+  uid: string,
+  group: ShortcutGroup,
+  index: number,
+  actorName?: string
+) {
   const id = sanitizeId(group.id, `group-${index}`);
   const payload: Record<string, unknown> = {
     id,
@@ -374,12 +560,18 @@ function buildGroupCreateDoc(uid: string, group: ShortcutGroup, index: number) {
     name: clampString(group.name, 80, 'Grup Baru'),
     color: VALID_GROUP_COLORS.has(group.color) ? group.color : 'indigo',
     icon: clampString(group.icon, 250000, 'Folder'),
-    order: typeof group.order === 'number' && Number.isFinite(group.order) ? Math.min(Math.max(0, group.order), 10000) : index + 1,
+    order:
+      typeof group.order === 'number' && Number.isFinite(group.order)
+        ? Math.min(Math.max(0, group.order), 10000)
+        : index + 1,
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   };
   if (group.description && group.description.trim()) {
     payload.description = clampString(group.description, 240);
+  }
+  if (actorName && actorName.trim()) {
+    payload.updatedByName = clampString(actorName, 80);
   }
   return { id, payload };
 }
@@ -388,7 +580,8 @@ function buildShortcutCreateDoc(
   uid: string,
   shortcut: ShortcutItem,
   validGroupIds: Set<string>,
-  fallbackGroupId: string
+  fallbackGroupId: string,
+  actorName?: string
 ) {
   const id = sanitizeId(shortcut.id, 'sc');
   const rawGroupId = sanitizeId(shortcut.groupId, 'group');
@@ -431,11 +624,18 @@ function buildShortcutCreateDoc(
   if (cleanTags) {
     payload.tags = cleanTags;
   }
+  if (actorName && actorName.trim()) {
+    payload.updatedByName = clampString(actorName, 80);
+  }
 
   return { id, payload };
 }
 
-function buildSettingsCreateDoc(uid: string, prefs: WorkspacePreferencesPayload) {
+function buildSettingsCreateDoc(
+  uid: string,
+  prefs: WorkspacePreferencesPayload,
+  actorName?: string
+) {
   const payload: Record<string, unknown> = {
     ownerId: uid,
     cardDensity: prefs.cardDensity,
@@ -451,78 +651,143 @@ function buildSettingsCreateDoc(uid: string, prefs: WorkspacePreferencesPayload)
     payload.customLogoSrc = prefs.customLogo.src;
     payload.customLogoFit = prefs.customLogo.fit === 'contain' ? 'contain' : 'cover';
   }
+  if (actorName && actorName.trim()) {
+    payload.updatedByName = clampString(actorName, 80);
+  }
   return payload;
 }
 
 export async function bootstrapInitialWorkspaceData(
   userId: string,
+  workspaceId: string,
   localGroups: ShortcutGroup[],
   localShortcuts: ShortcutItem[],
-  localPrefs: WorkspacePreferencesPayload
-): Promise<boolean> {
+  localPrefs: WorkspacePreferencesPayload,
+  actorName?: string
+): Promise<'migrated_legacy' | 'seeded_local' | 'joined_existing'> {
   const uid = sanitizeId(userId, 'user');
-  const groupsPath = `workspaces/${uid}/groups`;
-  const settingsPath = `workspaces/${uid}/settings/config`;
-  let migrated = false;
+  const wsId = sanitizeId(workspaceId || SHARED_WORKSPACE_ID, SHARED_WORKSPACE_ID);
+  const groupsPath = `workspaces/${wsId}/groups`;
+  const settingsPath = `workspaces/${wsId}/settings/config`;
 
   let existingGroupsSnap;
   try {
-    existingGroupsSnap = await getDocs(
-      query(collection(db, 'workspaces', uid, 'groups'), where('ownerId', '==', uid), limit(1))
-    );
+    // Check server when online so joining users don't overwrite server data because of empty local cache
+    const q = query(collection(db, 'workspaces', wsId, 'groups'), limit(1));
+    existingGroupsSnap = navigator.onLine
+      ? await getDocsFromServer(q).catch(() => getDocs(q))
+      : await getDocs(q);
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, groupsPath);
   }
 
-  if (existingGroupsSnap.empty && localGroups.length > 0) {
-    migrated = true;
-    const groupBatch = writeBatch(db);
-    const validGroupIds = new Set<string>();
+  let status: 'migrated_legacy' | 'seeded_local' | 'joined_existing' = 'joined_existing';
 
-    localGroups.forEach((group, idx) => {
-      const { id, payload } = buildGroupCreateDoc(uid, group, idx);
-      validGroupIds.add(id);
-      groupBatch.set(doc(db, 'workspaces', uid, 'groups', id), payload);
-    });
+  if (existingGroupsSnap.empty) {
+    let seedGroups = localGroups;
+    let seedShortcuts = localShortcuts;
+    let seedLogo = localPrefs.customLogo;
 
-    try {
-      await groupBatch.commit();
-    } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, groupsPath);
+    // If bootstrapping the default shared hub for the very first time, migrate user's legacy personal workspace if present
+    if (wsId === SHARED_WORKSPACE_ID && wsId !== uid) {
+      try {
+        const [legacyGroupsSnap, legacyShortcutsSnap, legacySettingsSnap] = await Promise.all([
+          getDocs(query(collection(db, 'workspaces', uid, 'groups'), limit(100))),
+          getDocs(query(collection(db, 'workspaces', uid, 'shortcuts'), limit(500))),
+          getDoc(doc(db, 'workspaces', uid, 'settings', 'config')),
+        ]);
+        if (!legacyGroupsSnap.empty) {
+          seedGroups = legacyGroupsSnap.docs
+            .map((d) => parseGroupDoc(d.id, d.data() as Record<string, unknown>))
+            .sort((a, b) => a.order - b.order);
+          seedShortcuts = legacyShortcutsSnap.docs.map((d) =>
+            parseShortcutDoc(d.id, d.data() as Record<string, unknown>)
+          );
+          if (legacySettingsSnap.exists()) {
+            const legacySettings = parseSettingsDoc(legacySettingsSnap.data() as Record<string, unknown>);
+            if (legacySettings.customLogo) {
+              seedLogo = legacySettings.customLogo;
+            }
+          }
+          status = 'migrated_legacy';
+        }
+      } catch {
+        // No legacy workspace or inaccessible; continue with localGroups
+      }
     }
 
-    if (localShortcuts.length > 0) {
-      const fallbackGroupId = Array.from(validGroupIds)[0];
-      const chunkSize = 400;
-      for (let i = 0; i < localShortcuts.length; i += chunkSize) {
-        const chunk = localShortcuts.slice(i, i + chunkSize);
-        const shortcutBatch = writeBatch(db);
-        chunk.forEach((sc) => {
-          const { id, payload } = buildShortcutCreateDoc(uid, sc, validGroupIds, fallbackGroupId);
-          shortcutBatch.set(doc(db, 'workspaces', uid, 'shortcuts', id), payload);
-        });
-        try {
-          await shortcutBatch.commit();
-        } catch (error) {
-          handleFirestoreError(error, OperationType.WRITE, `workspaces/${uid}/shortcuts`);
+    if (seedGroups.length > 0) {
+      if (status !== 'migrated_legacy') {
+        status = 'seeded_local';
+      }
+
+      const groupBatch = writeBatch(db);
+      const validGroupIds = new Set<string>();
+
+      seedGroups.forEach((group, idx) => {
+        const { id, payload } = buildGroupCreateDoc(uid, group, idx, actorName);
+        validGroupIds.add(id);
+        groupBatch.set(doc(db, 'workspaces', wsId, 'groups', id), payload);
+      });
+
+      try {
+        await groupBatch.commit();
+      } catch (error) {
+        handleFirestoreError(error, OperationType.WRITE, groupsPath);
+      }
+
+      if (seedShortcuts.length > 0) {
+        const fallbackGroupId = Array.from(validGroupIds)[0];
+        const chunkSize = 400;
+        for (let i = 0; i < seedShortcuts.length; i += chunkSize) {
+          const chunk = seedShortcuts.slice(i, i + chunkSize);
+          const shortcutBatch = writeBatch(db);
+          chunk.forEach((sc) => {
+            const { id, payload } = buildShortcutCreateDoc(
+              uid,
+              sc,
+              validGroupIds,
+              fallbackGroupId,
+              actorName
+            );
+            shortcutBatch.set(doc(db, 'workspaces', wsId, 'shortcuts', id), payload);
+          });
+          try {
+            await shortcutBatch.commit();
+          } catch (error) {
+            handleFirestoreError(error, OperationType.WRITE, `workspaces/${wsId}/shortcuts`);
+          }
         }
       }
     }
-  }
 
-  try {
-    const settingsRef = doc(db, 'workspaces', uid, 'settings', 'config');
-    const settingsSnap = await getDoc(settingsRef);
-    if (!settingsSnap.exists()) {
-      await setDoc(settingsRef, buildSettingsCreateDoc(uid, localPrefs));
+    try {
+      const settingsRef = doc(db, 'workspaces', wsId, 'settings', 'config');
+      const settingsSnap = await getDoc(settingsRef);
+      if (!settingsSnap.exists()) {
+        await setDoc(settingsRef, buildSettingsCreateDoc(uid, { ...localPrefs, customLogo: seedLogo }, actorName));
+      }
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, settingsPath);
     }
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, settingsPath);
+  } else {
+    try {
+      const settingsRef = doc(db, 'workspaces', wsId, 'settings', 'config');
+      const settingsSnap = await getDoc(settingsRef);
+      if (!settingsSnap.exists()) {
+        await setDoc(settingsRef, buildSettingsCreateDoc(uid, localPrefs, actorName));
+      }
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, settingsPath);
+    }
   }
 
-  return migrated;
+  return status;
 }
 
+// ============================================================================
+// Document Parsers
+// ============================================================================
 function parseGroupDoc(id: string, data: Record<string, unknown>): ShortcutGroup {
   return {
     id: String(data.id || id),
@@ -533,6 +798,7 @@ function parseGroupDoc(id: string, data: Record<string, unknown>): ShortcutGroup
       : 'indigo',
     icon: String(data.icon || 'Folder'),
     order: typeof data.order === 'number' ? data.order : 0,
+    updatedByName: typeof data.updatedByName === 'string' ? data.updatedByName : undefined,
   };
 }
 
@@ -555,6 +821,7 @@ function parseShortcutDoc(id: string, data: Record<string, unknown>): ShortcutIt
     clickCount: typeof data.clickCount === 'number' ? data.clickCount : 0,
     lastOpened: typeof data.lastOpened === 'number' ? data.lastOpened : undefined,
     tags: Array.isArray(data.tags) ? data.tags.map((t) => String(t)) : undefined,
+    updatedByName: typeof data.updatedByName === 'string' ? data.updatedByName : undefined,
     createdAt: toTimestampMillis(data.createdAt),
   };
 }
@@ -584,17 +851,52 @@ function parseSettingsDoc(data: Record<string, unknown>): WorkspacePreferencesPa
   };
 }
 
+function parseUserPreferencesDoc(data: Record<string, unknown>): UserPreferencesPayload {
+  return {
+    cardDensity:
+      data.cardDensity === 'small' || data.cardDensity === 'large' ? data.cardDensity : 'medium',
+    viewMode:
+      data.viewMode === 'list' || data.viewMode === 'sections' || data.viewMode === 'orbit'
+        ? data.viewMode
+        : 'grid',
+    theme: data.theme === 'dark' ? 'dark' : 'light',
+    uiStyle: data.uiStyle === 'classic' ? 'classic' : 'claymorphism',
+    sortBy: data.sortBy === 'recent' || data.sortBy === 'name' ? data.sortBy : 'clicks',
+    jarvisIntroEnabled: data.jarvisIntroEnabled !== false,
+    jarvisAudioEnabled: data.jarvisAudioEnabled !== false,
+    hudOverlayEnabled: data.hudOverlayEnabled !== false,
+  };
+}
+
+function parsePresenceDoc(id: string, data: Record<string, unknown>): WorkspacePresenceMember {
+  const role: UserRole =
+    data.appRole === 'manager' || data.appRole === 'lead' ? data.appRole : 'viewer';
+  return {
+    uid: String(data.uid || id),
+    displayName: clampString(String(data.displayName || 'Engineer'), 80, 'Engineer'),
+    photoURL: typeof data.photoURL === 'string' && data.photoURL.trim() ? data.photoURL : undefined,
+    appRole: role,
+    status: data.status === 'away' ? 'away' : 'online',
+    updatedAt: toTimestampMillis(data.updatedAt),
+  };
+}
+
 // ============================================================================
-// Real-Time Subscriptions (onSnapshot with Live Metadata Tracking)
+// Real-Time Subscriptions (Collaborative Multi-User + Live Presence)
 // ============================================================================
 export function subscribeToGroups(
-  userId: string,
-  onData: (groups: ShortcutGroup[], meta: SnapshotSyncMeta) => void,
+  workspaceId: string,
+  onData: (
+    groups: ShortcutGroup[],
+    meta: SnapshotSyncMeta,
+    remoteChange?: RemoteChangeSummary
+  ) => void,
   onError?: (err: unknown) => void
 ): Unsubscribe {
-  const uid = sanitizeId(userId, 'user');
-  const path = `workspaces/${uid}/groups`;
-  const q = query(collection(db, 'workspaces', uid, 'groups'), where('ownerId', '==', uid));
+  const wsId = sanitizeId(workspaceId || SHARED_WORKSPACE_ID, SHARED_WORKSPACE_ID);
+  const path = `workspaces/${wsId}/groups`;
+  const q = query(collection(db, 'workspaces', wsId, 'groups'), limit(100));
+  let isInitialSnapshot = true;
 
   return onSnapshot(
     q,
@@ -604,10 +906,37 @@ export function subscribeToGroups(
         parseGroupDoc(d.id, d.data() as Record<string, unknown>)
       );
       parsed.sort((a, b) => a.order - b.order);
-      onData(parsed, {
-        fromCache: snapshot.metadata.fromCache,
-        hasPendingWrites: snapshot.metadata.hasPendingWrites,
-      });
+
+      let remoteChange: RemoteChangeSummary | undefined;
+      if (!isInitialSnapshot && !snapshot.metadata.fromCache && !snapshot.metadata.hasPendingWrites) {
+        const changes = snapshot.docChanges();
+        if (changes.length > 0) {
+          let addedCount = 0;
+          let modifiedCount = 0;
+          let removedCount = 0;
+          let actorName: string | undefined;
+          let sampleTitle: string | undefined;
+          changes.forEach((c) => {
+            if (c.type === 'added') addedCount++;
+            else if (c.type === 'modified') modifiedCount++;
+            else if (c.type === 'removed') removedCount++;
+            const raw = c.doc.data() as Record<string, unknown>;
+            if (!actorName && typeof raw.updatedByName === 'string') actorName = raw.updatedByName;
+            if (!sampleTitle && typeof raw.name === 'string') sampleTitle = raw.name;
+          });
+          remoteChange = { addedCount, modifiedCount, removedCount, actorName, sampleTitle };
+        }
+      }
+      isInitialSnapshot = false;
+
+      onData(
+        parsed,
+        {
+          fromCache: snapshot.metadata.fromCache,
+          hasPendingWrites: snapshot.metadata.hasPendingWrites,
+        },
+        remoteChange
+      );
     },
     (error) => {
       const info = logFirestoreError(error, OperationType.LIST, path);
@@ -617,13 +946,18 @@ export function subscribeToGroups(
 }
 
 export function subscribeToShortcuts(
-  userId: string,
-  onData: (shortcuts: ShortcutItem[], meta: SnapshotSyncMeta) => void,
+  workspaceId: string,
+  onData: (
+    shortcuts: ShortcutItem[],
+    meta: SnapshotSyncMeta,
+    remoteChange?: RemoteChangeSummary
+  ) => void,
   onError?: (err: unknown) => void
 ): Unsubscribe {
-  const uid = sanitizeId(userId, 'user');
-  const path = `workspaces/${uid}/shortcuts`;
-  const q = query(collection(db, 'workspaces', uid, 'shortcuts'), where('ownerId', '==', uid));
+  const wsId = sanitizeId(workspaceId || SHARED_WORKSPACE_ID, SHARED_WORKSPACE_ID);
+  const path = `workspaces/${wsId}/shortcuts`;
+  const q = query(collection(db, 'workspaces', wsId, 'shortcuts'), limit(500));
+  let isInitialSnapshot = true;
 
   return onSnapshot(
     q,
@@ -632,10 +966,37 @@ export function subscribeToShortcuts(
       const parsed: ShortcutItem[] = snapshot.docs.map((d) =>
         parseShortcutDoc(d.id, d.data() as Record<string, unknown>)
       );
-      onData(parsed, {
-        fromCache: snapshot.metadata.fromCache,
-        hasPendingWrites: snapshot.metadata.hasPendingWrites,
-      });
+
+      let remoteChange: RemoteChangeSummary | undefined;
+      if (!isInitialSnapshot && !snapshot.metadata.fromCache && !snapshot.metadata.hasPendingWrites) {
+        const changes = snapshot.docChanges();
+        if (changes.length > 0) {
+          let addedCount = 0;
+          let modifiedCount = 0;
+          let removedCount = 0;
+          let actorName: string | undefined;
+          let sampleTitle: string | undefined;
+          changes.forEach((c) => {
+            if (c.type === 'added') addedCount++;
+            else if (c.type === 'modified') modifiedCount++;
+            else if (c.type === 'removed') removedCount++;
+            const raw = c.doc.data() as Record<string, unknown>;
+            if (!actorName && typeof raw.updatedByName === 'string') actorName = raw.updatedByName;
+            if (!sampleTitle && typeof raw.title === 'string') sampleTitle = raw.title;
+          });
+          remoteChange = { addedCount, modifiedCount, removedCount, actorName, sampleTitle };
+        }
+      }
+      isInitialSnapshot = false;
+
+      onData(
+        parsed,
+        {
+          fromCache: snapshot.metadata.fromCache,
+          hasPendingWrites: snapshot.metadata.hasPendingWrites,
+        },
+        remoteChange
+      );
     },
     (error) => {
       const info = logFirestoreError(error, OperationType.LIST, path);
@@ -645,13 +1006,13 @@ export function subscribeToShortcuts(
 }
 
 export function subscribeToSettings(
-  userId: string,
+  workspaceId: string,
   onData: (settings: WorkspacePreferencesPayload, meta: SnapshotSyncMeta) => void,
   onError?: (err: unknown) => void
 ): Unsubscribe {
-  const uid = sanitizeId(userId, 'user');
-  const path = `workspaces/${uid}/settings/config`;
-  const ref = doc(db, 'workspaces', uid, 'settings', 'config');
+  const wsId = sanitizeId(workspaceId || SHARED_WORKSPACE_ID, SHARED_WORKSPACE_ID);
+  const path = `workspaces/${wsId}/settings/config`;
+  const ref = doc(db, 'workspaces', wsId, 'settings', 'config');
 
   return onSnapshot(
     ref,
@@ -670,21 +1031,147 @@ export function subscribeToSettings(
   );
 }
 
-export async function refreshWorkspaceFromServer(userId: string): Promise<{
+export function subscribeToUserPreferences(
+  userId: string,
+  onData: (prefs: UserPreferencesPayload, meta: SnapshotSyncMeta) => void,
+  onError?: (err: unknown) => void
+): Unsubscribe {
+  const uid = sanitizeId(userId, 'user');
+  const path = `users/${uid}/private/preferences`;
+  const ref = doc(db, 'users', uid, 'private', 'preferences');
+
+  return onSnapshot(
+    ref,
+    { includeMetadataChanges: true },
+    (snapshot) => {
+      if (!snapshot.exists()) return;
+      onData(parseUserPreferencesDoc(snapshot.data() as Record<string, unknown>), {
+        fromCache: snapshot.metadata.fromCache,
+        hasPendingWrites: snapshot.metadata.hasPendingWrites,
+      });
+    },
+    (error) => {
+      const info = logFirestoreError(error, OperationType.GET, path);
+      onError?.(new Error(JSON.stringify(info)));
+    }
+  );
+}
+
+export function subscribeToWorkspacePresence(
+  workspaceId: string,
+  onData: (members: WorkspacePresenceMember[]) => void,
+  onError?: (err: unknown) => void
+): Unsubscribe {
+  const wsId = sanitizeId(workspaceId || SHARED_WORKSPACE_ID, SHARED_WORKSPACE_ID);
+  const path = `workspaces/${wsId}/presence`;
+  const q = query(collection(db, 'workspaces', wsId, 'presence'), limit(100));
+
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const now = Date.now();
+      const activeCutoffMs = 3 * 60 * 1000; // 3 minutes live presence window
+      const members = snapshot.docs
+        .map((d) => parsePresenceDoc(d.id, d.data() as Record<string, unknown>))
+        .filter((m) => now - m.updatedAt <= activeCutoffMs)
+        .sort((a, b) => {
+          if (a.status !== b.status) return a.status === 'online' ? -1 : 1;
+          return b.updatedAt - a.updatedAt;
+        });
+      onData(members);
+    },
+    (error) => {
+      const info = logFirestoreError(error, OperationType.LIST, path);
+      onError?.(new Error(JSON.stringify(info)));
+    }
+  );
+}
+
+export async function upsertWorkspacePresence(
+  user: User,
+  workspaceId: string,
+  appRole: UserRole,
+  status: 'online' | 'away' = 'online'
+): Promise<void> {
+  const uid = sanitizeId(user.uid, 'user');
+  const wsId = sanitizeId(workspaceId || SHARED_WORKSPACE_ID, SHARED_WORKSPACE_ID);
+  const path = `workspaces/${wsId}/presence/${uid}`;
+  const ref = doc(db, 'workspaces', wsId, 'presence', uid);
+
+  const displayName = getActorDisplayName(user);
+  const photoURL = user.photoURL ? clampString(user.photoURL, 500) : '';
+
+  try {
+    const snap = await getDoc(ref);
+    if (!snap.exists()) {
+      const payload: Record<string, unknown> = {
+        uid,
+        displayName,
+        appRole,
+        status,
+        updatedAt: serverTimestamp(),
+      };
+      if (photoURL) {
+        payload.photoURL = photoURL;
+      }
+      await setDoc(ref, payload);
+    } else {
+      const payload: Record<string, unknown> = {
+        displayName,
+        appRole,
+        status,
+        updatedAt: serverTimestamp(),
+      };
+      if (photoURL) {
+        payload.photoURL = photoURL;
+      } else {
+        payload.photoURL = deleteField();
+      }
+      await updateDoc(ref, payload);
+    }
+  } catch (error) {
+    logFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function removeWorkspacePresence(
+  userId: string,
+  workspaceId: string
+): Promise<void> {
+  const uid = sanitizeId(userId, 'user');
+  const wsId = sanitizeId(workspaceId || SHARED_WORKSPACE_ID, SHARED_WORKSPACE_ID);
+  const path = `workspaces/${wsId}/presence/${uid}`;
+  try {
+    await deleteDoc(doc(db, 'workspaces', wsId, 'presence', uid));
+  } catch (error) {
+    if (!isNotFoundError(error)) {
+      logFirestoreError(error, OperationType.DELETE, path);
+    }
+  }
+}
+
+export async function refreshWorkspaceFromServer(
+  userId: string,
+  workspaceId: string
+): Promise<{
   groups: ShortcutGroup[];
   shortcuts: ShortcutItem[];
   settings: WorkspacePreferencesPayload | null;
+  userPrefs: UserPreferencesPayload | null;
 }> {
   const uid = sanitizeId(userId, 'user');
-  const groupsQuery = query(collection(db, 'workspaces', uid, 'groups'), where('ownerId', '==', uid));
-  const shortcutsQuery = query(collection(db, 'workspaces', uid, 'shortcuts'), where('ownerId', '==', uid));
-  const settingsRef = doc(db, 'workspaces', uid, 'settings', 'config');
+  const wsId = sanitizeId(workspaceId || SHARED_WORKSPACE_ID, SHARED_WORKSPACE_ID);
+  const groupsQuery = query(collection(db, 'workspaces', wsId, 'groups'), limit(100));
+  const shortcutsQuery = query(collection(db, 'workspaces', wsId, 'shortcuts'), limit(500));
+  const settingsRef = doc(db, 'workspaces', wsId, 'settings', 'config');
+  const userPrefsRef = doc(db, 'users', uid, 'private', 'preferences');
 
   try {
-    const [groupsSnap, shortcutsSnap, settingsSnap] = await Promise.all([
+    const [groupsSnap, shortcutsSnap, settingsSnap, userPrefsSnap] = await Promise.all([
       getDocsFromServer(groupsQuery),
       getDocsFromServer(shortcutsQuery),
       getDocFromServer(settingsRef),
+      getDocFromServer(userPrefsRef).catch(() => null),
     ]);
 
     const groups = groupsSnap.docs
@@ -699,27 +1186,41 @@ export async function refreshWorkspaceFromServer(userId: string): Promise<{
       ? parseSettingsDoc(settingsSnap.data() as Record<string, unknown>)
       : null;
 
-    return { groups, shortcuts, settings };
+    const userPrefs =
+      userPrefsSnap && userPrefsSnap.exists()
+        ? parseUserPreferencesDoc(userPrefsSnap.data() as Record<string, unknown>)
+        : null;
+
+    return { groups, shortcuts, settings, userPrefs };
   } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, `workspaces/${uid}`);
+    handleFirestoreError(error, OperationType.LIST, `workspaces/${wsId}`);
   }
 }
 
 // ============================================================================
-// CRUD Operations (Shortcuts, Groups, Settings, Full Import/Reset)
+// CRUD Operations (Workspace Shortcuts, Groups, Branding, Private Prefs)
 // ============================================================================
 export async function createShortcutInFirestore(
   userId: string,
-  shortcut: ShortcutItem
+  workspaceId: string,
+  shortcut: ShortcutItem,
+  actorName?: string
 ): Promise<void> {
   const uid = sanitizeId(userId, 'user');
+  const wsId = sanitizeId(workspaceId || SHARED_WORKSPACE_ID, SHARED_WORKSPACE_ID);
   const scId = sanitizeId(shortcut.id, 'sc');
-  const path = `workspaces/${uid}/shortcuts/${scId}`;
+  const path = `workspaces/${wsId}/shortcuts/${scId}`;
   const validGroupId = sanitizeId(shortcut.groupId, 'group');
-  const { payload } = buildShortcutCreateDoc(uid, { ...shortcut, id: scId }, new Set([validGroupId]), validGroupId);
+  const { payload } = buildShortcutCreateDoc(
+    uid,
+    { ...shortcut, id: scId },
+    new Set([validGroupId]),
+    validGroupId,
+    actorName
+  );
 
   try {
-    await setDoc(doc(db, 'workspaces', uid, 'shortcuts', scId), payload);
+    await setDoc(doc(db, 'workspaces', wsId, 'shortcuts', scId), payload);
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
   }
@@ -727,11 +1228,14 @@ export async function createShortcutInFirestore(
 
 export async function updateShortcutInFirestore(
   userId: string,
-  shortcut: ShortcutItem
+  workspaceId: string,
+  shortcut: ShortcutItem,
+  actorName?: string
 ): Promise<void> {
   const uid = sanitizeId(userId, 'user');
+  const wsId = sanitizeId(workspaceId || SHARED_WORKSPACE_ID, SHARED_WORKSPACE_ID);
   const scId = sanitizeId(shortcut.id, 'sc');
-  const path = `workspaces/${uid}/shortcuts/${scId}`;
+  const path = `workspaces/${wsId}/shortcuts/${scId}`;
 
   const trimmedIconValue = shortcut.iconValue?.trim();
   if (trimmedIconValue && trimmedIconValue.length > 250000) {
@@ -749,14 +1253,15 @@ export async function updateShortcutInFirestore(
     iconValue: trimmedIconValue ? clampString(trimmedIconValue, 250000) : deleteField(),
     color: shortcut.color?.trim() ? clampString(shortcut.color, 30) : deleteField(),
     tags: sanitizeTags(shortcut.tags) ?? deleteField(),
+    updatedByName: actorName ? clampString(actorName, 80) : deleteField(),
     updatedAt: serverTimestamp(),
   };
 
   try {
-    await updateDoc(doc(db, 'workspaces', uid, 'shortcuts', scId), updatePayload);
+    await updateDoc(doc(db, 'workspaces', wsId, 'shortcuts', scId), updatePayload);
   } catch (error) {
     if (isNotFoundError(error)) {
-      await createShortcutInFirestore(uid, { ...shortcut, id: scId });
+      await createShortcutInFirestore(uid, wsId, { ...shortcut, id: scId }, actorName);
       return;
     }
     handleFirestoreError(error, OperationType.UPDATE, path);
@@ -764,17 +1269,16 @@ export async function updateShortcutInFirestore(
 }
 
 export async function recordShortcutLaunchInFirestore(
-  userId: string,
+  workspaceId: string,
   shortcutId: string,
-  nextClickCount: number,
   lastOpened: number
 ): Promise<void> {
-  const uid = sanitizeId(userId, 'user');
+  const wsId = sanitizeId(workspaceId || SHARED_WORKSPACE_ID, SHARED_WORKSPACE_ID);
   const scId = sanitizeId(shortcutId, 'sc');
-  const path = `workspaces/${uid}/shortcuts/${scId}`;
+  const path = `workspaces/${wsId}/shortcuts/${scId}`;
   try {
-    await updateDoc(doc(db, 'workspaces', uid, 'shortcuts', scId), {
-      clickCount: Math.min(Math.max(0, Math.floor(nextClickCount)), 100000000),
+    await updateDoc(doc(db, 'workspaces', wsId, 'shortcuts', scId), {
+      clickCount: increment(1),
       lastOpened: Math.floor(lastOpened),
       updatedAt: serverTimestamp(),
     });
@@ -787,18 +1291,23 @@ export async function recordShortcutLaunchInFirestore(
 }
 
 export async function toggleShortcutPinInFirestore(
-  userId: string,
+  workspaceId: string,
   shortcutId: string,
-  isPinned: boolean
+  isPinned: boolean,
+  actorName?: string
 ): Promise<void> {
-  const uid = sanitizeId(userId, 'user');
+  const wsId = sanitizeId(workspaceId || SHARED_WORKSPACE_ID, SHARED_WORKSPACE_ID);
   const scId = sanitizeId(shortcutId, 'sc');
-  const path = `workspaces/${uid}/shortcuts/${scId}`;
+  const path = `workspaces/${wsId}/shortcuts/${scId}`;
   try {
-    await updateDoc(doc(db, 'workspaces', uid, 'shortcuts', scId), {
+    const payload: Record<string, unknown> = {
       isPinned: Boolean(isPinned),
       updatedAt: serverTimestamp(),
-    });
+    };
+    if (actorName && actorName.trim()) {
+      payload.updatedByName = clampString(actorName, 80);
+    }
+    await updateDoc(doc(db, 'workspaces', wsId, 'shortcuts', scId), payload);
   } catch (error) {
     if (isNotFoundError(error)) {
       return;
@@ -808,20 +1317,24 @@ export async function toggleShortcutPinInFirestore(
 }
 
 export async function deleteShortcutFromFirestore(
-  userId: string,
+  workspaceId: string,
   shortcutId: string
 ): Promise<void> {
-  const uid = sanitizeId(userId, 'user');
+  const wsId = sanitizeId(workspaceId || SHARED_WORKSPACE_ID, SHARED_WORKSPACE_ID);
   const scId = sanitizeId(shortcutId, 'sc');
-  const path = `workspaces/${uid}/shortcuts/${scId}`;
+  const path = `workspaces/${wsId}/shortcuts/${scId}`;
   try {
-    await deleteDoc(doc(db, 'workspaces', uid, 'shortcuts', scId));
+    await deleteDoc(doc(db, 'workspaces', wsId, 'shortcuts', scId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }
 }
 
-function buildGroupUpdateDoc(group: ShortcutGroup, index: number): Record<string, unknown> {
+function buildGroupUpdateDoc(
+  group: ShortcutGroup,
+  index: number,
+  actorName?: string
+): Record<string, unknown> {
   if (group.icon && group.icon.length > 250000) {
     throw new Error('Ukuran foto ikon grup terlalu besar (maksimal 250KB).');
   }
@@ -834,36 +1347,42 @@ function buildGroupUpdateDoc(group: ShortcutGroup, index: number): Record<string
       typeof group.order === 'number' && Number.isFinite(group.order)
         ? Math.min(Math.max(0, group.order), 10000)
         : index + 1,
+    updatedByName: actorName ? clampString(actorName, 80) : deleteField(),
     updatedAt: serverTimestamp(),
   };
 }
 
 export async function syncGroupsToFirestore(
   userId: string,
+  workspaceId: string,
   _prevGroups: ShortcutGroup[],
-  nextGroups: ShortcutGroup[]
+  nextGroups: ShortcutGroup[],
+  actorName?: string
 ): Promise<void> {
   const uid = sanitizeId(userId, 'user');
-  const groupsCol = collection(db, 'workspaces', uid, 'groups');
-  const groupsPath = `workspaces/${uid}/groups`;
+  const wsId = sanitizeId(workspaceId || SHARED_WORKSPACE_ID, SHARED_WORKSPACE_ID);
+  const groupsCol = collection(db, 'workspaces', wsId, 'groups');
+  const groupsPath = `workspaces/${wsId}/groups`;
 
-  // Validate all payloads in memory before touching Firestore
   const prepared = nextGroups.map((group, index) => {
     const gId = sanitizeId(group.id, `group-${index}`);
-    const createDoc = buildGroupCreateDoc(uid, { ...group, id: gId }, index);
-    const updatePayload = buildGroupUpdateDoc(group, index);
+    const createDoc = buildGroupCreateDoc(uid, { ...group, id: gId }, index, actorName);
+    const updatePayload = buildGroupUpdateDoc(group, index, actorName);
     return { gId, createPayload: createDoc.payload, updatePayload };
   });
 
-  const existingSnap = await getDocs(query(groupsCol, where('ownerId', '==', uid)));
+  const existingSnap = await getDocs(query(groupsCol, limit(100)));
   const existingIds = new Set(existingSnap.docs.map((d) => d.id));
   const nextIds = new Set(prepared.map((p) => p.gId));
 
-  const batch = writeBatch(db);
-  const ops: { type: 'set' | 'update' | 'delete'; ref: ReturnType<typeof doc>; payload?: Record<string, unknown> }[] = [];
+  const ops: {
+    type: 'set' | 'update' | 'delete';
+    ref: ReturnType<typeof doc>;
+    payload?: Record<string, unknown>;
+  }[] = [];
 
   for (const item of prepared) {
-    const ref = doc(db, 'workspaces', uid, 'groups', item.gId);
+    const ref = doc(db, 'workspaces', wsId, 'groups', item.gId);
     if (existingIds.has(item.gId)) {
       ops.push({ type: 'update', ref, payload: item.updatePayload });
     } else {
@@ -880,23 +1399,14 @@ export async function syncGroupsToFirestore(
   if (ops.length === 0) return;
 
   try {
-    if (ops.length <= 400) {
-      ops.forEach((op) => {
-        if (op.type === 'set' && op.payload) batch.set(op.ref, op.payload);
-        else if (op.type === 'update' && op.payload) batch.update(op.ref, op.payload);
-        else if (op.type === 'delete') batch.delete(op.ref);
+    for (let i = 0; i < ops.length; i += 400) {
+      const chunkBatch = writeBatch(db);
+      ops.slice(i, i + 400).forEach((op) => {
+        if (op.type === 'set' && op.payload) chunkBatch.set(op.ref, op.payload);
+        else if (op.type === 'update' && op.payload) chunkBatch.update(op.ref, op.payload);
+        else if (op.type === 'delete') chunkBatch.delete(op.ref);
       });
-      await batch.commit();
-    } else {
-      for (let i = 0; i < ops.length; i += 400) {
-        const chunkBatch = writeBatch(db);
-        ops.slice(i, i + 400).forEach((op) => {
-          if (op.type === 'set' && op.payload) chunkBatch.set(op.ref, op.payload);
-          else if (op.type === 'update' && op.payload) chunkBatch.update(op.ref, op.payload);
-          else if (op.type === 'delete') chunkBatch.delete(op.ref);
-        });
-        await chunkBatch.commit();
-      }
+      await chunkBatch.commit();
     }
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, groupsPath);
@@ -904,13 +1414,14 @@ export async function syncGroupsToFirestore(
 }
 
 export async function deleteGroupInFirestore(
-  userId: string,
+  workspaceId: string,
   groupId: string,
   mode: 'reassign' | 'purge',
   shortcutIds: string[],
-  targetGroupId?: string
+  targetGroupId?: string,
+  actorName?: string
 ): Promise<void> {
-  const uid = sanitizeId(userId, 'user');
+  const wsId = sanitizeId(workspaceId || SHARED_WORKSPACE_ID, SHARED_WORKSPACE_ID);
   const gId = sanitizeId(groupId, 'group');
 
   if (shortcutIds.length > 0) {
@@ -920,15 +1431,19 @@ export async function deleteGroupInFirestore(
         const batch = writeBatch(db);
         shortcutIds.slice(i, i + 400).forEach((rawId) => {
           const scId = sanitizeId(rawId, 'sc');
-          batch.update(doc(db, 'workspaces', uid, 'shortcuts', scId), {
+          const updateData: Record<string, unknown> = {
             groupId: safeTargetGroupId,
             updatedAt: serverTimestamp(),
-          });
+          };
+          if (actorName && actorName.trim()) {
+            updateData.updatedByName = clampString(actorName, 80);
+          }
+          batch.update(doc(db, 'workspaces', wsId, 'shortcuts', scId), updateData);
         });
         try {
           await batch.commit();
         } catch (error) {
-          handleFirestoreError(error, OperationType.UPDATE, `workspaces/${uid}/shortcuts`);
+          handleFirestoreError(error, OperationType.UPDATE, `workspaces/${wsId}/shortcuts`);
         }
       }
     } else if (mode === 'purge') {
@@ -936,44 +1451,49 @@ export async function deleteGroupInFirestore(
         const batch = writeBatch(db);
         shortcutIds.slice(i, i + 400).forEach((rawId) => {
           const scId = sanitizeId(rawId, 'sc');
-          batch.delete(doc(db, 'workspaces', uid, 'shortcuts', scId));
+          batch.delete(doc(db, 'workspaces', wsId, 'shortcuts', scId));
         });
         try {
           await batch.commit();
         } catch (error) {
-          handleFirestoreError(error, OperationType.DELETE, `workspaces/${uid}/shortcuts`);
+          handleFirestoreError(error, OperationType.DELETE, `workspaces/${wsId}/shortcuts`);
         }
       }
     }
   }
 
-  const groupPath = `workspaces/${uid}/groups/${gId}`;
+  const groupPath = `workspaces/${wsId}/groups/${gId}`;
   try {
-    await deleteDoc(doc(db, 'workspaces', uid, 'groups', gId));
+    await deleteDoc(doc(db, 'workspaces', wsId, 'groups', gId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, groupPath);
   }
 }
 
 export async function reassignShortcutsGroupInFirestore(
-  userId: string,
+  workspaceId: string,
   shortcutIds: string[],
-  toGroupId: string
+  toGroupId: string,
+  actorName?: string
 ): Promise<void> {
   if (shortcutIds.length === 0) return;
-  const uid = sanitizeId(userId, 'user');
+  const wsId = sanitizeId(workspaceId || SHARED_WORKSPACE_ID, SHARED_WORKSPACE_ID);
   const targetGroupId = sanitizeId(toGroupId, 'group');
-  const path = `workspaces/${uid}/shortcuts`;
+  const path = `workspaces/${wsId}/shortcuts`;
 
   try {
     for (let i = 0; i < shortcutIds.length; i += 400) {
       const batch = writeBatch(db);
       shortcutIds.slice(i, i + 400).forEach((rawId) => {
         const scId = sanitizeId(rawId, 'sc');
-        batch.update(doc(db, 'workspaces', uid, 'shortcuts', scId), {
+        const updateData: Record<string, unknown> = {
           groupId: targetGroupId,
           updatedAt: serverTimestamp(),
-        });
+        };
+        if (actorName && actorName.trim()) {
+          updateData.updatedByName = clampString(actorName, 80);
+        }
+        batch.update(doc(db, 'workspaces', wsId, 'shortcuts', scId), updateData);
       });
       await batch.commit();
     }
@@ -982,18 +1502,29 @@ export async function reassignShortcutsGroupInFirestore(
   }
 }
 
-export async function savePreferencesToFirestore(
+export async function saveUserPreferencesToFirestore(
   userId: string,
-  prefs: WorkspacePreferencesPayload
+  prefs: UserPreferencesPayload
 ): Promise<void> {
   const uid = sanitizeId(userId, 'user');
-  const path = `workspaces/${uid}/settings/config`;
-  const ref = doc(db, 'workspaces', uid, 'settings', 'config');
+  const path = `users/${uid}/private/preferences`;
+  const ref = doc(db, 'users', uid, 'private', 'preferences');
 
   try {
     const snap = await getDoc(ref);
     if (!snap.exists()) {
-      await setDoc(ref, buildSettingsCreateDoc(uid, prefs));
+      await setDoc(ref, {
+        ownerId: uid,
+        cardDensity: prefs.cardDensity,
+        viewMode: prefs.viewMode,
+        theme: prefs.theme,
+        uiStyle: prefs.uiStyle === 'classic' ? 'classic' : 'claymorphism',
+        sortBy: prefs.sortBy === 'recent' || prefs.sortBy === 'name' ? prefs.sortBy : 'clicks',
+        jarvisIntroEnabled: Boolean(prefs.jarvisIntroEnabled),
+        jarvisAudioEnabled: Boolean(prefs.jarvisAudioEnabled),
+        hudOverlayEnabled: Boolean(prefs.hudOverlayEnabled),
+        updatedAt: serverTimestamp(),
+      });
     } else {
       await updateDoc(ref, {
         cardDensity: prefs.cardDensity,
@@ -1003,6 +1534,7 @@ export async function savePreferencesToFirestore(
         sortBy: prefs.sortBy === 'recent' || prefs.sortBy === 'name' ? prefs.sortBy : 'clicks',
         jarvisIntroEnabled: Boolean(prefs.jarvisIntroEnabled),
         jarvisAudioEnabled: Boolean(prefs.jarvisAudioEnabled),
+        hudOverlayEnabled: Boolean(prefs.hudOverlayEnabled),
         updatedAt: serverTimestamp(),
       });
     }
@@ -1013,32 +1545,43 @@ export async function savePreferencesToFirestore(
 
 export async function saveCustomLogoToFirestore(
   userId: string,
+  workspaceId: string,
   customLogo: CustomLogoConfig | null,
-  fallbackPrefs: WorkspacePreferencesPayload
+  fallbackPrefs: WorkspacePreferencesPayload,
+  actorName?: string
 ): Promise<void> {
   if (customLogo?.src && customLogo.src.length > 250000) {
     throw new Error('Ukuran data logo terlalu besar untuk Firestore (maksimal 250KB).');
   }
   const uid = sanitizeId(userId, 'user');
-  const path = `workspaces/${uid}/settings/config`;
-  const ref = doc(db, 'workspaces', uid, 'settings', 'config');
+  const wsId = sanitizeId(workspaceId || SHARED_WORKSPACE_ID, SHARED_WORKSPACE_ID);
+  const path = `workspaces/${wsId}/settings/config`;
+  const ref = doc(db, 'workspaces', wsId, 'settings', 'config');
 
   try {
     const snap = await getDoc(ref);
     if (!snap.exists()) {
-      await setDoc(ref, buildSettingsCreateDoc(uid, { ...fallbackPrefs, customLogo }));
+      await setDoc(ref, buildSettingsCreateDoc(uid, { ...fallbackPrefs, customLogo }, actorName));
     } else if (customLogo && customLogo.src.trim().length > 0) {
-      await updateDoc(ref, {
+      const updateData: Record<string, unknown> = {
         customLogoSrc: customLogo.src,
         customLogoFit: customLogo.fit === 'contain' ? 'contain' : 'cover',
         updatedAt: serverTimestamp(),
-      });
+      };
+      if (actorName && actorName.trim()) {
+        updateData.updatedByName = clampString(actorName, 80);
+      }
+      await updateDoc(ref, updateData);
     } else {
-      await updateDoc(ref, {
+      const updateData: Record<string, unknown> = {
         customLogoSrc: deleteField(),
         customLogoFit: deleteField(),
         updatedAt: serverTimestamp(),
-      });
+      };
+      if (actorName && actorName.trim()) {
+        updateData.updatedByName = clampString(actorName, 80);
+      }
+      await updateDoc(ref, updateData);
     }
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
@@ -1047,17 +1590,20 @@ export async function saveCustomLogoToFirestore(
 
 export async function replaceWorkspaceDataInFirestore(
   userId: string,
+  workspaceId: string,
   newGroups: ShortcutGroup[],
-  newShortcuts: ShortcutItem[]
+  newShortcuts: ShortcutItem[],
+  actorName?: string
 ): Promise<void> {
   const uid = sanitizeId(userId, 'user');
-  const shortcutsCol = collection(db, 'workspaces', uid, 'shortcuts');
-  const groupsCol = collection(db, 'workspaces', uid, 'groups');
+  const wsId = sanitizeId(workspaceId || SHARED_WORKSPACE_ID, SHARED_WORKSPACE_ID);
+  const shortcutsCol = collection(db, 'workspaces', wsId, 'shortcuts');
+  const groupsCol = collection(db, 'workspaces', wsId, 'groups');
 
   // 1. Pre-build & validate ALL payloads in memory BEFORE writing anything
   const preparedGroups = newGroups.map((group, idx) => {
-    const { id, payload: createPayload } = buildGroupCreateDoc(uid, group, idx);
-    const updatePayload = buildGroupUpdateDoc(group, idx);
+    const { id, payload: createPayload } = buildGroupCreateDoc(uid, group, idx, actorName);
+    const updatePayload = buildGroupUpdateDoc(group, idx, actorName);
     return { id, createPayload, updatePayload };
   });
 
@@ -1071,7 +1617,8 @@ export async function replaceWorkspaceDataInFirestore(
             uid,
             sc,
             validGroupIds,
-            fallbackGroupId
+            fallbackGroupId,
+            actorName
           );
           const trimmedIconValue = sc.iconValue?.trim();
           const updatePayload: Record<string, unknown> = {
@@ -1085,16 +1632,17 @@ export async function replaceWorkspaceDataInFirestore(
             iconValue: trimmedIconValue ? clampString(trimmedIconValue, 250000) : deleteField(),
             color: sc.color?.trim() ? clampString(sc.color, 30) : deleteField(),
             tags: sanitizeTags(sc.tags) ?? deleteField(),
+            updatedByName: actorName ? clampString(actorName, 80) : deleteField(),
             updatedAt: serverTimestamp(),
           };
           return { id, createPayload, updatePayload };
         })
       : [];
 
-  // 2. Fetch existing documents to compute safe diff without emptying active snapshots
+  // 2. Fetch existing documents (unfiltered by ownerId so collaborative workspace stays in sync)
   const [existingGrpSnap, existingScSnap] = await Promise.all([
-    getDocs(query(groupsCol, where('ownerId', '==', uid))),
-    getDocs(query(shortcutsCol, where('ownerId', '==', uid))),
+    getDocs(query(groupsCol, limit(100))),
+    getDocs(query(shortcutsCol, limit(500))),
   ]);
 
   const existingGroupIds = new Set(existingGrpSnap.docs.map((d) => d.id));
@@ -1107,7 +1655,7 @@ export async function replaceWorkspaceDataInFirestore(
       for (let i = 0; i < preparedGroups.length; i += 400) {
         const batch = writeBatch(db);
         preparedGroups.slice(i, i + 400).forEach((item) => {
-          const ref = doc(db, 'workspaces', uid, 'groups', item.id);
+          const ref = doc(db, 'workspaces', wsId, 'groups', item.id);
           if (existingGroupIds.has(item.id)) {
             batch.update(ref, item.updatePayload);
           } else {
@@ -1117,7 +1665,7 @@ export async function replaceWorkspaceDataInFirestore(
         await batch.commit();
       }
     } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, `workspaces/${uid}/groups`);
+      handleFirestoreError(error, OperationType.WRITE, `workspaces/${wsId}/groups`);
     }
   }
 
@@ -1127,7 +1675,7 @@ export async function replaceWorkspaceDataInFirestore(
       for (let i = 0; i < preparedShortcuts.length; i += 400) {
         const batch = writeBatch(db);
         preparedShortcuts.slice(i, i + 400).forEach((item) => {
-          const ref = doc(db, 'workspaces', uid, 'shortcuts', item.id);
+          const ref = doc(db, 'workspaces', wsId, 'shortcuts', item.id);
           if (existingShortcutIds.has(item.id)) {
             batch.update(ref, item.updatePayload);
           } else {
@@ -1137,7 +1685,7 @@ export async function replaceWorkspaceDataInFirestore(
         await batch.commit();
       }
     } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, `workspaces/${uid}/shortcuts`);
+      handleFirestoreError(error, OperationType.WRITE, `workspaces/${wsId}/shortcuts`);
     }
   }
 
@@ -1151,7 +1699,7 @@ export async function replaceWorkspaceDataInFirestore(
         await batch.commit();
       }
     } catch (error) {
-      handleFirestoreError(error, OperationType.DELETE, `workspaces/${uid}/shortcuts`);
+      handleFirestoreError(error, OperationType.DELETE, `workspaces/${wsId}/shortcuts`);
     }
   }
 
@@ -1165,7 +1713,7 @@ export async function replaceWorkspaceDataInFirestore(
         await batch.commit();
       }
     } catch (error) {
-      handleFirestoreError(error, OperationType.DELETE, `workspaces/${uid}/groups`);
+      handleFirestoreError(error, OperationType.DELETE, `workspaces/${wsId}/groups`);
     }
   }
 }

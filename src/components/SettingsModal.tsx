@@ -31,10 +31,24 @@ import {
   LogOut,
   ExternalLink,
   RefreshCw,
+  Users,
+  Share2,
+  UserCheck,
+  Globe,
 } from 'lucide-react';
 import { User } from 'firebase/auth';
-import { CardDensity, ViewMode, UserRole, CustomLogoConfig, LogoFitMode, UiStyle } from '../types';
+import {
+  CardDensity,
+  ViewMode,
+  UserRole,
+  CustomLogoConfig,
+  LogoFitMode,
+  UiStyle,
+  WorkspacePresenceMember,
+  WorkspaceSummary,
+} from '../types';
 import { ROLE_CONFIGS } from '../services/auth';
+import { SHARED_WORKSPACE_ID, sanitizeWorkspaceRoomId } from '../services/storage';
 import { processLogoImageFile } from '../utils/imageHelper';
 import {
   FIREBASE_PROJECT_ID,
@@ -83,6 +97,11 @@ interface SettingsModalProps {
   onSignOutGoogle?: () => void;
   onSyncLocalToCloud?: () => void;
   onRefreshFromCloud?: () => void;
+  activeWorkspaceId?: string;
+  activeWorkspaceSummary?: WorkspaceSummary | null;
+  presenceMembers?: WorkspacePresenceMember[];
+  onSwitchWorkspace?: (workspaceId: string) => void;
+  onCopyWorkspaceLink?: (workspaceId: string) => void;
   onAppInstalled?: () => void;
 }
 
@@ -122,6 +141,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onSignOutGoogle,
   onSyncLocalToCloud,
   onRefreshFromCloud,
+  activeWorkspaceId = SHARED_WORKSPACE_ID,
+  activeWorkspaceSummary = null,
+  presenceMembers = [],
+  onSwitchWorkspace,
+  onCopyWorkspaceLink,
   onAppInstalled,
 }) => {
   const [logoUrlInput, setLogoUrlInput] = useState('');
@@ -129,6 +153,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [isProcessingLogo, setIsProcessingLogo] = useState(false);
   const [previewImgError, setPreviewImgError] = useState(false);
   const [copiedHost, setCopiedHost] = useState(false);
+  const [customRoomInput, setCustomRoomInput] = useState('');
   const fileInputRef = useRef<HTMLInputElement>(null);
   const logoSectionRef = useRef<HTMLDivElement>(null);
   const firebaseSectionRef = useRef<HTMLDivElement>(null);
@@ -142,6 +167,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       } else {
         setLogoUrlInput('');
       }
+      if (
+        activeWorkspaceId !== SHARED_WORKSPACE_ID &&
+        (!firebaseUser || activeWorkspaceId !== firebaseUser.uid)
+      ) {
+        setCustomRoomInput(activeWorkspaceId);
+      } else {
+        setCustomRoomInput('');
+      }
       if (initialFocusSection === 'logo') {
         setTimeout(() => {
           logoSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -152,7 +185,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         }, 60);
       }
     }
-  }, [isOpen, customLogo, initialFocusSection]);
+  }, [isOpen, customLogo, initialFocusSection, activeWorkspaceId, firebaseUser]);
 
   if (!isOpen) return null;
 
@@ -1106,14 +1139,166 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       )}
                     </div>
                   </div>
+
+                  <div className="p-3 rounded-xl bg-white dark:bg-neutral-900 border border-indigo-200/80 dark:border-indigo-900/60 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <p className="text-xs font-bold text-neutral-900 dark:text-neutral-100 flex items-center gap-1.5">
+                          <Users className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
+                          <span>Ruang Kolaborasi Real-Time</span>
+                        </p>
+                        <p className="text-[11px] text-neutral-500 dark:text-neutral-400">
+                          {activeWorkspaceSummary?.name || (activeWorkspaceId === firebaseUser.uid ? 'Workspace Pribadi' : activeWorkspaceId)}
+                          <span className="mx-1.5">·</span>
+                          <code className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-neutral-100 dark:bg-neutral-800 text-neutral-700 dark:text-neutral-300">
+                            {activeWorkspaceId}
+                          </code>
+                        </p>
+                      </div>
+                      {onCopyWorkspaceLink && activeWorkspaceId !== firebaseUser.uid && (
+                        <button
+                          type="button"
+                          onClick={() => onCopyWorkspaceLink(activeWorkspaceId)}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-semibold rounded-lg bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 hover:bg-indigo-100 dark:hover:bg-indigo-900/60 transition-colors cursor-pointer"
+                        >
+                          <Share2 className="w-3 h-3" />
+                          <span>Salin Link Tim</span>
+                        </button>
+                      )}
+                    </div>
+
+                    {onSwitchWorkspace && (
+                      <div className="space-y-2">
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          <button
+                            type="button"
+                            onClick={() => onSwitchWorkspace(SHARED_WORKSPACE_ID)}
+                            className={`px-3 py-2 rounded-lg border text-left transition-all cursor-pointer ${
+                              activeWorkspaceId === SHARED_WORKSPACE_ID
+                                ? 'border-indigo-600 dark:border-indigo-400 bg-indigo-50/70 dark:bg-indigo-950/40 ring-1 ring-indigo-600 dark:ring-indigo-400'
+                                : 'border-neutral-200 dark:border-neutral-800 hover:border-neutral-300 dark:hover:border-neutral-700'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-xs font-bold text-neutral-900 dark:text-neutral-100 flex items-center gap-1.5">
+                                <Globe className="w-3.5 h-3.5 text-emerald-500" />
+                                <span>Workspace Tim Bersama</span>
+                              </span>
+                              {activeWorkspaceId === SHARED_WORKSPACE_ID && (
+                                <Check className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
+                              )}
+                            </div>
+                            <p className="text-[10px] text-neutral-500 dark:text-neutral-400 mt-0.5">
+                              Update real-time antar semua pengguna Google.
+                            </p>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => onSwitchWorkspace(firebaseUser.uid)}
+                            className={`px-3 py-2 rounded-lg border text-left transition-all cursor-pointer ${
+                              activeWorkspaceId === firebaseUser.uid
+                                ? 'border-indigo-600 dark:border-indigo-400 bg-indigo-50/70 dark:bg-indigo-950/40 ring-1 ring-indigo-600 dark:ring-indigo-400'
+                                : 'border-neutral-200 dark:border-neutral-800 hover:border-neutral-300 dark:hover:border-neutral-700'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-xs font-bold text-neutral-900 dark:text-neutral-100 flex items-center gap-1.5">
+                                <Lock className="w-3.5 h-3.5 text-amber-500" />
+                                <span>Workspace Pribadi</span>
+                              </span>
+                              {activeWorkspaceId === firebaseUser.uid && (
+                                <Check className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
+                              )}
+                            </div>
+                            <p className="text-[10px] text-neutral-500 dark:text-neutral-400 mt-0.5">
+                              Khusus perangkat milik akun Anda sendiri.
+                            </p>
+                          </button>
+                        </div>
+
+                        <div className="flex items-center gap-2 pt-1">
+                          <input
+                            type="text"
+                            value={customRoomInput}
+                            onChange={(e) => setCustomRoomInput(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' && customRoomInput.trim()) {
+                                e.preventDefault();
+                                onSwitchWorkspace(sanitizeWorkspaceRoomId(customRoomInput));
+                              }
+                            }}
+                            placeholder="Buat / gabung Room Tim khusus (cth: divisi-it)"
+                            className="flex-1 min-w-0 px-2.5 py-1.5 text-xs rounded-lg border border-neutral-200 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-800 text-neutral-900 dark:text-neutral-100 placeholder:text-neutral-400 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                          />
+                          <button
+                            type="button"
+                            disabled={!customRoomInput.trim()}
+                            onClick={() => onSwitchWorkspace(sanitizeWorkspaceRoomId(customRoomInput))}
+                            className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white transition-colors shrink-0 cursor-pointer"
+                          >
+                            Gabung Room
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Live Presence Members */}
+                    {presenceMembers.length > 0 && (
+                      <div className="pt-2 border-t border-neutral-100 dark:border-neutral-800">
+                        <p className="text-[11px] font-semibold text-neutral-700 dark:text-neutral-300 mb-2 flex items-center gap-1.5">
+                          <UserCheck className="w-3.5 h-3.5 text-emerald-500" />
+                          <span>Pengguna Online Saat Ini ({presenceMembers.length})</span>
+                        </p>
+                        <div className="flex flex-wrap gap-1.5">
+                          {presenceMembers.map((member) => {
+                            const isSelf = member.uid === firebaseUser.uid;
+                            return (
+                              <div
+                                key={member.uid}
+                                className="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg bg-neutral-50 dark:bg-neutral-800/80 border border-neutral-200 dark:border-neutral-700 text-[11px]"
+                              >
+                                <span className="relative shrink-0">
+                                  {member.photoURL ? (
+                                    <img
+                                      src={member.photoURL}
+                                      alt={member.displayName}
+                                      className="w-4 h-4 rounded-full object-cover"
+                                    />
+                                  ) : (
+                                    <span className="w-4 h-4 rounded-full bg-indigo-600 text-white text-[9px] font-bold flex items-center justify-center">
+                                      {member.displayName[0]?.toUpperCase() || 'U'}
+                                    </span>
+                                  )}
+                                  <span
+                                    className={`absolute -bottom-0.5 -right-0.5 w-2 h-2 rounded-full border border-white dark:border-neutral-900 ${
+                                      member.status === 'online' ? 'bg-emerald-500' : 'bg-amber-400'
+                                    }`}
+                                  />
+                                </span>
+                                <span className="font-semibold text-neutral-800 dark:text-neutral-200 max-w-[120px] truncate">
+                                  {member.displayName}
+                                  {isSelf ? ' (Anda)' : ''}
+                                </span>
+                                <span className="text-[10px] font-mono text-neutral-500 dark:text-neutral-400">
+                                  {ROLE_CONFIGS[member.appRole]?.name || member.appRole}
+                                </span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
                   <p className="text-[11px] text-emerald-800 dark:text-emerald-300 bg-emerald-50/80 dark:bg-emerald-950/35 border border-emerald-200/70 dark:border-emerald-800/40 rounded-lg px-3 py-2">
-                    Masuk dengan akun Google yang sama di komputer lain atau HP Anda untuk langsung menyinkronkan pintasan, grup, logo kustom, tema, gaya Clay 3D/Klasik, tata letak, dan densitas secara real-time.
+                    Berbagai pengguna dengan akun Google berbeda yang bergabung di Workspace Tim Bersama (atau membuka link room yang sama) otomatis melihat perubahan pintasan, grup, hitungan klik, dan logo secara real-time. Preferensi tema, tata letak, dan HUD tetap bersifat pribadi per akun.
                   </p>
                 </div>
               ) : (
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-2 border-t border-neutral-200/70 dark:border-neutral-800">
                   <p className="text-xs text-neutral-600 dark:text-neutral-300">
-                    Saat ini memakai penyimpanan lokal browser. Masuk dengan Google agar seluruh pintasan &amp; pengaturan tampilan tersinkron otomatis di berbagai PC dan HP.
+                    Saat ini memakai penyimpanan lokal browser. Masuk dengan Google agar seluruh pintasan &amp; grup tersinkron otomatis secara real-time antar berbagai pengguna, PC, dan HP.
                   </p>
                   {onSignInGoogle && (
                     <button

@@ -593,3 +593,71 @@ export function saveStoredSortBy(sort: import('../types').SortOption): void {
   }
 }
 
+// Multi-User Workspace & Shareable Hub Room Storage
+export const SHARED_WORKSPACE_ID = 'onestop-hub-shared';
+const STORAGE_ACTIVE_WORKSPACE_KEY = 'onestop_hub_active_workspace_v1';
+
+export function sanitizeWorkspaceRoomId(raw: string): string {
+  const cleaned = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_\-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64);
+  return cleaned.length >= 2 ? cleaned : SHARED_WORKSPACE_ID;
+}
+
+export function getUrlHubWorkspaceId(): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const hub = params.get('hub');
+    if (!hub || !hub.trim()) return null;
+    const raw = hub.trim();
+    // Preserve exact UID when someone links a personal workspace, or sanitize room slug
+    const valid = /^[a-zA-Z0-9_\-]+$/.test(raw) ? raw.slice(0, 128) : sanitizeWorkspaceRoomId(raw);
+    return valid || null;
+  } catch {
+    return null;
+  }
+}
+
+export function getStoredActiveWorkspaceId(): string {
+  const fromUrl = getUrlHubWorkspaceId();
+  if (fromUrl) {
+    saveStoredActiveWorkspaceId(fromUrl);
+    return fromUrl;
+  }
+  try {
+    const saved = localStorage.getItem(STORAGE_ACTIVE_WORKSPACE_KEY);
+    if (saved && /^[a-zA-Z0-9_\-]+$/.test(saved.trim())) {
+      return saved.trim().slice(0, 128);
+    }
+    return SHARED_WORKSPACE_ID;
+  } catch {
+    return SHARED_WORKSPACE_ID;
+  }
+}
+
+export function saveStoredActiveWorkspaceId(workspaceId: string): void {
+  try {
+    const trimmed = workspaceId.trim().slice(0, 128);
+    if (trimmed) {
+      localStorage.setItem(STORAGE_ACTIVE_WORKSPACE_KEY, trimmed);
+    }
+  } catch {
+    // Ignore
+  }
+}
+
+export function buildWorkspaceShareUrl(workspaceId: string): string {
+  if (typeof window === 'undefined') return `?hub=${encodeURIComponent(workspaceId)}`;
+  try {
+    const url = new URL(window.location.href);
+    url.searchParams.set('hub', workspaceId);
+    return url.toString();
+  } catch {
+    return `${window.location.origin}${window.location.pathname}?hub=${encodeURIComponent(workspaceId)}`;
+  }
+}
+
