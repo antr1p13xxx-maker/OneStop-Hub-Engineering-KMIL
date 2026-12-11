@@ -26,6 +26,13 @@
                 color 250ms cubic-bezier(0.16, 1, 0.3, 1);
   }
 
+  button,
+  [role="button"],
+  .clay-card,
+  .clay-subcard {
+    -webkit-tap-highlight-color: transparent;
+  }
+
   /* Smooth transition class added to html during theme changes */
   .theme-transitioning,
   .theme-transitioning *,

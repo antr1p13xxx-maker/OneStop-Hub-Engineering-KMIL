@@ -361,22 +361,22 @@ export const SystemHudOverlay: React.FC<SystemHudOverlayProps> = ({
       aria-label="HUD Monitor Sistem"
       className="fixed inset-0 z-30 pointer-events-none select-none"
     >
-      {/* Perimeter Corner Brackets (Desktop lg+) */}
+      {/* Perimeter Corner Brackets (Mobile & Desktop) */}
       <div
         aria-hidden="true"
-        className={`hidden lg:block fixed top-2 left-2 w-3.5 h-3.5 border-t border-l ${bracketColor}`}
+        className={`fixed top-1.5 left-1.5 lg:top-2 lg:left-2 w-2.5 h-2.5 lg:w-3.5 lg:h-3.5 border-t border-l ${bracketColor}`}
       />
       <div
         aria-hidden="true"
-        className={`hidden lg:block fixed top-2 right-2 w-3.5 h-3.5 border-t border-r ${bracketColor}`}
+        className={`fixed top-1.5 right-1.5 lg:top-2 lg:right-2 w-2.5 h-2.5 lg:w-3.5 lg:h-3.5 border-t border-r ${bracketColor}`}
       />
       <div
         aria-hidden="true"
-        className={`hidden lg:block fixed bottom-2 left-2 w-3.5 h-3.5 border-b border-l ${bracketColor}`}
+        className={`hidden sm:block fixed bottom-2 left-2 w-3.5 h-3.5 border-b border-l ${bracketColor}`}
       />
       <div
         aria-hidden="true"
-        className={`hidden lg:block fixed bottom-2 right-2 w-3.5 h-3.5 border-b border-r ${bracketColor}`}
+        className={`hidden sm:block fixed bottom-2 right-2 w-3.5 h-3.5 border-b border-r ${bracketColor}`}
       />
 
       {/* Side-edge hairline ticks on wide monitors */}
@@ -442,7 +442,7 @@ export const SystemHudOverlay: React.FC<SystemHudOverlayProps> = ({
               </span>
             )}
           </span>
-          <div className="hidden sm:block w-7 h-1 rounded-full bg-neutral-200 dark:bg-neutral-800 overflow-hidden">
+          <div className="w-4 sm:w-7 h-1 rounded-full bg-neutral-200 dark:bg-neutral-800 overflow-hidden shrink-0">
             <div
               className={`h-full origin-left transition-transform duration-500 ease-out ${cpuBarColor}`}
               style={{ transform: `scaleX(${Math.max(0.06, telemetry.cpuPercent / 100)})` }}
@@ -475,7 +475,7 @@ export const SystemHudOverlay: React.FC<SystemHudOverlayProps> = ({
             </strong>
           </span>
           {telemetry.memPercent !== null && (
-            <div className="hidden sm:block w-7 h-1 rounded-full bg-neutral-200 dark:bg-neutral-800 overflow-hidden">
+            <div className="w-4 sm:w-7 h-1 rounded-full bg-neutral-200 dark:bg-neutral-800 overflow-hidden shrink-0">
               <div
                 className={`h-full origin-left transition-transform duration-500 ease-out ${memBarColor}`}
                 style={{ transform: `scaleX(${Math.max(0.06, telemetry.memPercent / 100)})` }}

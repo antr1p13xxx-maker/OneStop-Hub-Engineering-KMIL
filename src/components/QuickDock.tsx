@@ -58,7 +58,7 @@ export const QuickDock: React.FC<QuickDockProps> = ({
           return (
             <div
               key={item.id}
-              className={`group relative flex items-center gap-2.5 p-2.5 rounded-lg border border-neutral-200/70 dark:border-neutral-800/80 ${colorTheme.cardHoverBorder} bg-neutral-50/60 dark:bg-neutral-800/40 hover:bg-neutral-100/60 dark:hover:bg-neutral-800/80 transition-all text-left clay-subcard clay-subcard-hover`}
+              className={`group relative flex items-center gap-2.5 p-2.5 rounded-lg border border-neutral-200/70 dark:border-neutral-800/80 ${colorTheme.cardHoverBorder} bg-neutral-50/60 dark:bg-neutral-800/40 hover:bg-neutral-100/60 dark:hover:bg-neutral-800/80 active:scale-[0.97] transition-all text-left clay-subcard clay-subcard-hover touch-manipulation`}
             >
               <button
                 type="button"
@@ -108,7 +108,7 @@ export const QuickDock: React.FC<QuickDockProps> = ({
                 </div>
               </button>
 
-              <div className="shrink-0 flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
+              <div className="shrink-0 flex items-center gap-1 opacity-75 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity">
                 <button
                   type="button"
                   onClick={() => onUnpin(item)}

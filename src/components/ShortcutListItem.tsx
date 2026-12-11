@@ -91,7 +91,7 @@ export const ShortcutListItem: React.FC<ShortcutListItemProps> = React.memo(({
   return (
     <div
       onClick={() => onLaunch(shortcut)}
-      className={`group relative ${showMenu ? 'z-30' : ''} flex items-center justify-between gap-3 sm:gap-4 p-3 hover:bg-indigo-50/40 dark:hover:bg-indigo-950/25 border-b border-neutral-100 dark:border-neutral-800/80 transition-colors cursor-pointer text-xs`}
+      className={`group relative ${showMenu ? 'z-30' : ''} flex items-center justify-between gap-3 sm:gap-4 p-3 hover:bg-indigo-50/40 dark:hover:bg-indigo-950/25 active:scale-[0.99] border-b border-neutral-100 dark:border-neutral-800/80 transition-all cursor-pointer text-xs touch-manipulation`}
     >
       {/* Icon + Title + Group */}
       <div className="flex items-center gap-3 min-w-0 flex-1">

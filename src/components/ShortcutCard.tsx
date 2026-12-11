@@ -76,6 +76,8 @@ export const ShortcutCard: React.FC<ShortcutCardProps> = React.memo(({
   const rotateY = useTransform(smoothX, [-0.5, 0.5], [-tiltLimit, tiltLimit]);
   const sheenBackground = useMotionTemplate`radial-gradient(240px circle at ${smoothSheenX}% ${smoothSheenY}%, var(--clay-sheen-color, rgba(255, 255, 255, 0.28)), transparent 72%)`;
 
+  const touchPulseTimerRef = useRef<number | null>(null);
+
   const resetTilt = () => {
     pointerX.set(0);
     pointerY.set(0);
@@ -83,20 +85,49 @@ export const ShortcutCard: React.FC<ShortcutCardProps> = React.memo(({
     sheenPercentY.set(50);
   };
 
-  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (shouldReduceMotion || showMenu || e.pointerType !== 'mouse' || !cardRef.current) {
-      return;
-    }
+  const updatePointerTilt = (clientX: number, clientY: number) => {
+    if (!cardRef.current) return;
     const rect = cardRef.current.getBoundingClientRect();
     if (rect.width === 0 || rect.height === 0) return;
 
-    const relX = (e.clientX - rect.left) / rect.width;
-    const relY = (e.clientY - rect.top) / rect.height;
+    const relX = (clientX - rect.left) / rect.width;
+    const relY = (clientY - rect.top) / rect.height;
 
     pointerX.set(Math.max(-0.5, Math.min(0.5, relX - 0.5)));
     pointerY.set(Math.max(-0.5, Math.min(0.5, relY - 0.5)));
     sheenPercentX.set(Math.max(0, Math.min(100, relX * 100)));
     sheenPercentY.set(Math.max(0, Math.min(100, relY * 100)));
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (shouldReduceMotion || showMenu || e.pointerType !== 'mouse') {
+      return;
+    }
+    updatePointerTilt(e.clientX, e.clientY);
+  };
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (shouldReduceMotion || showMenu || e.pointerType === 'mouse') {
+      return;
+    }
+    if (touchPulseTimerRef.current !== null) {
+      window.clearTimeout(touchPulseTimerRef.current);
+      touchPulseTimerRef.current = null;
+    }
+    updatePointerTilt(e.clientX, e.clientY);
+    setIsHovered(true);
+  };
+
+  const handlePointerRelease = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.pointerType === 'mouse') return;
+    if (touchPulseTimerRef.current !== null) {
+      window.clearTimeout(touchPulseTimerRef.current);
+    }
+    touchPulseTimerRef.current = window.setTimeout(() => {
+      setIsHovered(false);
+      resetTilt();
+      touchPulseTimerRef.current = null;
+    }, 170);
   };
 
   useEffect(() => {
@@ -120,6 +151,9 @@ export const ShortcutCard: React.FC<ShortcutCardProps> = React.memo(({
     return () => {
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
+      }
+      if (touchPulseTimerRef.current !== null) {
+        window.clearTimeout(touchPulseTimerRef.current);
       }
     };
   }, []);
@@ -188,13 +222,19 @@ export const ShortcutCard: React.FC<ShortcutCardProps> = React.memo(({
     <motion.div
       ref={cardRef}
       onClick={() => onLaunch(shortcut)}
+      onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
+      onPointerUp={handlePointerRelease}
       onHoverStart={() => setIsHovered(true)}
       onHoverEnd={() => {
         setIsHovered(false);
         resetTilt();
       }}
       onPointerCancel={() => {
+        if (touchPulseTimerRef.current !== null) {
+          window.clearTimeout(touchPulseTimerRef.current);
+          touchPulseTimerRef.current = null;
+        }
         setIsHovered(false);
         resetTilt();
       }}
@@ -208,9 +248,9 @@ export const ShortcutCard: React.FC<ShortcutCardProps> = React.memo(({
             }
       }
       whileHover={shouldReduceMotion || showMenu ? undefined : { y: -5, scale: 1.016 }}
-      whileTap={shouldReduceMotion || showMenu ? undefined : { y: -1, scale: 0.982 }}
+      whileTap={shouldReduceMotion || showMenu ? undefined : { y: -1, scale: 0.975 }}
       transition={{ type: 'spring', stiffness: 420, damping: 26, mass: 0.68 }}
-      className={`group relative ${showMenu ? 'z-30' : 'hover:z-10'} bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 ${colorTheme.cardHoverBorder} ${containerPadding} cursor-pointer clay-card flex flex-col justify-between`}
+      className={`group relative ${showMenu ? 'z-30' : 'hover:z-10'} bg-white dark:bg-neutral-900 border border-neutral-200 dark:border-neutral-800 ${colorTheme.cardHoverBorder} ${containerPadding} cursor-pointer clay-card flex flex-col justify-between touch-manipulation`}
     >
       {/* Tactile clay specular highlight following pointer */}
       {!shouldReduceMotion && (

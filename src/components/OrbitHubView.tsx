@@ -1,7 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import {
   motion,
-  AnimatePresence,
   useReducedMotion,
   useMotionValue,
   useTransform,
@@ -21,6 +20,7 @@ import {
   ChevronRight,
   Layers,
   Camera,
+  X,
 } from 'lucide-react';
 import { ShortcutItem, ShortcutGroup, CustomLogoConfig } from '../types';
 import { DynamicIcon, isImageIcon } from './DynamicIcon';
@@ -76,7 +76,13 @@ export const OrbitHubView: React.FC<OrbitHubViewProps> = ({
   const [failedFavicons, setFailedFavicons] = useState<Record<string, boolean>>({});
   const [failedCustomPhotos, setFailedCustomPhotos] = useState<Record<string, boolean>>({});
   const [logoError, setLogoError] = useState(false);
+  const [isTouchInput, setIsTouchInput] = useState(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(hover: none)').matches
+      : false
+  );
   const stageRef = useRef<HTMLDivElement>(null);
+  const lastPointerTypeRef = useRef<string>(isTouchInput ? 'touch' : 'mouse');
   const shouldReduceMotion = useReducedMotion();
   const orbitRotation = useMotionValue(0);
   const counterRotation = useTransform(orbitRotation, (deg) => -deg);
@@ -328,31 +334,66 @@ export const OrbitHubView: React.FC<OrbitHubViewProps> = ({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [orbitItems, shortcuts, isOrbitExpanded, activeOrbitIndex, activeShortcut, audioEnabled, onLaunch]);
 
-  // Radius percentage inside the square orbital stage (generous separation from center HUD)
-  const radiusPct = orbitItems.length <= 4 ? 35 : orbitItems.length <= 8 ? 38.5 : 41;
+  // Responsive orbital sizing across mobile phones (< 480px) up to large desktop monitors
+  const isCompactStage = stageSize < 480;
+  const radiusPct = isCompactStage
+    ? orbitItems.length <= 4
+      ? 33.5
+      : orbitItems.length <= 8
+      ? 36.5
+      : 38.5
+    : orbitItems.length <= 4
+    ? 35
+    : orbitItems.length <= 8
+    ? 38.5
+    : 41;
   const expandedRadiusPx = stageSize * (radiusPct / 100);
-  const gatheredRadiusPx = orbitItems.length <= 1 ? 0 : orbitItems.length <= 5 ? 30 : 38;
+  const gatheredRadiusPx =
+    orbitItems.length <= 1
+      ? 0
+      : isCompactStage
+      ? orbitItems.length <= 5
+        ? 19
+        : 25
+      : orbitItems.length <= 5
+      ? 30
+      : 38;
+  const gatheredOffsetY = isCompactStage ? -12 : -20;
 
   const renderCenterHud = () =>
     activeShortcut ? (
-      <div className="space-y-1.5 animate-in fade-in duration-150 w-full">
-        <div className="inline-flex items-center justify-center gap-1 text-[10px] font-mono uppercase tracking-wider text-amber-400 flex-wrap">
+      <div className="relative space-y-1 sm:space-y-1.5 animate-in fade-in duration-150 w-full">
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            setInspectedItem(null);
+            setIsOrbitExpanded(false);
+          }}
+          title="Kumpulkan kembali pintasan ke tengah"
+          aria-label="Tutup Orbit"
+          className="absolute -top-1 -right-1 p-1 rounded-full text-neutral-400 hover:text-amber-300 hover:bg-amber-500/15 transition-colors cursor-pointer"
+        >
+          <X className="w-3 h-3" />
+        </button>
+
+        <div className="inline-flex items-center justify-center gap-1 text-[9px] sm:text-[10px] font-mono uppercase tracking-wider text-amber-400 flex-wrap px-3">
           <span>
             {activeShortcut.type === 'directory'
-              ? 'Direktori Drive'
+              ? 'Drive'
               : activeShortcut.type === 'protocol'
-              ? 'App Desktop'
-              : 'Layanan Web'}
+              ? 'App'
+              : 'Web'}
           </span>
           <span aria-hidden="true">·</span>
           <span className="tabular-nums">{activeShortcut.clickCount} klik</span>
         </div>
 
-        <h3 className="text-sm sm:text-lg font-extrabold text-white leading-tight line-clamp-2 break-words">
+        <h3 className="text-xs sm:text-lg font-extrabold text-white leading-tight line-clamp-2 break-words">
           {activeShortcut.title}
         </h3>
 
-        <p className="text-[10px] sm:text-xs font-mono text-amber-300/90 truncate px-1">
+        <p className="text-[9px] sm:text-xs font-mono text-amber-300/90 truncate px-1">
           {activeShortcut.url}
         </p>
 
@@ -363,16 +404,19 @@ export const OrbitHubView: React.FC<OrbitHubViewProps> = ({
         )}
 
         {/* Quick Center Action Strip */}
-        <div className="flex flex-wrap items-center justify-center gap-1.5 pt-1.5">
+        <div className="flex flex-wrap items-center justify-center gap-1 sm:gap-1.5 pt-1 sm:pt-1.5">
           <button
             type="button"
-            onClick={() => onLaunch(activeShortcut)}
-            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 text-neutral-950 text-[11px] font-bold shadow-[0_0_15px_rgba(245,158,11,0.4)] transition-colors cursor-pointer"
+            onClick={(e) => {
+              e.stopPropagation();
+              onLaunch(activeShortcut);
+            }}
+            className="inline-flex items-center gap-1 px-2 py-0.5 sm:px-2.5 sm:py-1 rounded-lg bg-amber-500 hover:bg-amber-400 text-neutral-950 text-[10px] sm:text-[11px] font-bold shadow-[0_0_15px_rgba(245,158,11,0.4)] transition-colors cursor-pointer"
           >
             {activeShortcut.type === 'directory' ? (
-              <FolderOpen className="w-3 h-3" />
+              <FolderOpen className="w-2.5 h-2.5 sm:w-3 sm:h-3" />
             ) : (
-              <ExternalLink className="w-3 h-3" />
+              <ExternalLink className="w-2.5 h-2.5 sm:w-3 sm:h-3" />
             )}
             <span>Buka</span>
           </button>
@@ -381,12 +425,12 @@ export const OrbitHubView: React.FC<OrbitHubViewProps> = ({
             type="button"
             onClick={(e) => handleCopy(e, activeShortcut)}
             title="Salin Alamat / Path"
-            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-amber-500/35 bg-neutral-900/90 hover:bg-neutral-800 text-amber-300 text-[11px] font-medium transition-colors cursor-pointer"
+            className="inline-flex items-center gap-1 px-1.5 py-0.5 sm:px-2 sm:py-1 rounded-lg border border-amber-500/35 bg-neutral-900/90 hover:bg-neutral-800 text-amber-300 text-[10px] sm:text-[11px] font-medium transition-colors cursor-pointer"
           >
             {copiedId === activeShortcut.id ? (
-              <Check className="w-3 h-3 text-emerald-400" />
+              <Check className="w-2.5 h-2.5 sm:w-3 sm:h-3 text-emerald-400" />
             ) : (
-              <Copy className="w-3 h-3" />
+              <Copy className="w-2.5 h-2.5 sm:w-3 sm:h-3" />
             )}
             <span className="hidden sm:inline">
               {copiedId === activeShortcut.id ? 'Disalin' : 'Salin'}
@@ -397,7 +441,10 @@ export const OrbitHubView: React.FC<OrbitHubViewProps> = ({
             <>
               <button
                 type="button"
-                onClick={() => onTogglePin(activeShortcut)}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onTogglePin(activeShortcut);
+                }}
                 title={activeShortcut.isPinned ? 'Lepas Pin' : 'Sematkan'}
                 className={`p-1 rounded-lg border transition-colors cursor-pointer ${
                   activeShortcut.isPinned
@@ -405,15 +452,18 @@ export const OrbitHubView: React.FC<OrbitHubViewProps> = ({
                     : 'border-neutral-700 bg-neutral-900/90 hover:bg-neutral-800 text-neutral-300'
                 }`}
               >
-                <Pin className="w-3 h-3" />
+                <Pin className="w-2.5 h-2.5 sm:w-3 sm:h-3" />
               </button>
               <button
                 type="button"
-                onClick={() => onEdit(activeShortcut)}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onEdit(activeShortcut);
+                }}
                 title="Edit Pintasan"
                 className="p-1 rounded-lg border border-neutral-700 bg-neutral-900/90 hover:bg-neutral-800 text-neutral-300 hover:text-white transition-colors cursor-pointer"
               >
-                <Edit2 className="w-3 h-3" />
+                <Edit2 className="w-2.5 h-2.5 sm:w-3 sm:h-3" />
               </button>
             </>
           )}
@@ -421,12 +471,13 @@ export const OrbitHubView: React.FC<OrbitHubViewProps> = ({
           {canDeleteShortcut && (
             <button
               type="button"
-              onClick={() => {
+              onClick={(e) => {
+                e.stopPropagation();
                 onDelete(activeShortcut.id);
                 setInspectedItem(null);
               }}
               title="Hapus Pintasan"
-              className="p-1 rounded-lg border border-rose-500/30 bg-rose-950/40 hover:bg-rose-900/60 text-rose-400 transition-colors cursor-pointer"
+              className="hidden sm:inline-flex p-1 rounded-lg border border-rose-500/30 bg-rose-950/40 hover:bg-rose-900/60 text-rose-400 transition-colors cursor-pointer"
             >
               <Trash2 className="w-3 h-3" />
             </button>
@@ -434,9 +485,25 @@ export const OrbitHubView: React.FC<OrbitHubViewProps> = ({
         </div>
       </div>
     ) : (
-      <div className="space-y-1 w-full">
+      <div className="relative space-y-0.5 sm:space-y-1 w-full">
+        {isOrbitExpanded && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              setInspectedItem(null);
+              setIsOrbitExpanded(false);
+            }}
+            title="Kumpulkan kembali pintasan ke tengah"
+            aria-label="Tutup Orbit"
+            className="sm:hidden absolute -top-1 -right-1 p-1 rounded-full text-neutral-400 hover:text-amber-300 hover:bg-amber-500/15 transition-colors cursor-pointer"
+          >
+            <X className="w-3 h-3" />
+          </button>
+        )}
+
         {activeGroup && isImageIcon(activeGroup.icon) ? (
-          <div className="w-10 h-10 sm:w-12 sm:h-12 rounded-xl border border-amber-500/50 bg-neutral-900/90 overflow-hidden mx-auto mb-1.5 shadow-[0_0_24px_rgba(245,158,11,0.3)]">
+          <div className="w-8 h-8 sm:w-12 sm:h-12 rounded-xl border border-amber-500/50 bg-neutral-900/90 overflow-hidden mx-auto mb-1 sm:mb-1.5 shadow-[0_0_24px_rgba(245,158,11,0.3)]">
             <img
               src={activeGroup.icon}
               alt={activeGroup.name}
@@ -444,7 +511,7 @@ export const OrbitHubView: React.FC<OrbitHubViewProps> = ({
             />
           </div>
         ) : customLogo?.src && !logoError ? (
-          <div className="relative w-10 h-10 sm:w-12 sm:h-12 mx-auto mb-1.5 group/orbitlogo">
+          <div className="relative w-8 h-8 sm:w-12 sm:h-12 mx-auto mb-1 sm:mb-1.5 group/orbitlogo">
             <div className="w-full h-full rounded-xl border border-amber-500/45 bg-neutral-900/90 overflow-hidden shadow-[0_0_20px_rgba(245,158,11,0.25)]">
               <img
                 src={customLogo.src}
@@ -458,54 +525,60 @@ export const OrbitHubView: React.FC<OrbitHubViewProps> = ({
             {!activeGroup && onOpenLogoSettings && (
               <button
                 type="button"
-                onClick={onOpenLogoSettings}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenLogoSettings();
+                }}
                 title={
                   canEditLogo
                     ? 'Ganti Foto Logo OneStop Hub'
                     : 'Ganti Foto Logo OneStop Hub (Perlu Lead/Manager)'
                 }
                 aria-label="Ganti Foto Logo OneStop Hub"
-                className="absolute -bottom-1 -right-1 w-5 h-5 rounded-full bg-neutral-900 border border-amber-400/70 text-amber-300 hover:bg-amber-500 hover:text-neutral-950 flex items-center justify-center shadow transition-colors cursor-pointer"
+                className="absolute -bottom-1 -right-1 w-4 h-4 sm:w-5 sm:h-5 rounded-full bg-neutral-900 border border-amber-400/70 text-amber-300 hover:bg-amber-500 hover:text-neutral-950 flex items-center justify-center shadow transition-colors cursor-pointer"
               >
-                <Camera className="w-2.5 h-2.5" />
+                <Camera className="w-2 h-2 sm:w-2.5 sm:h-2.5" />
               </button>
             )}
           </div>
         ) : activeGroup ? (
-          <div className="w-9 h-9 sm:w-11 sm:h-11 rounded-xl border border-amber-500/40 bg-amber-500/10 flex items-center justify-center mx-auto mb-1.5 text-amber-400 shadow-[0_0_20px_rgba(245,158,11,0.2)]">
-            <DynamicIcon name={activeGroup.icon} className="w-5 h-5" />
+          <div className="w-8 h-8 sm:w-11 sm:h-11 rounded-xl border border-amber-500/40 bg-amber-500/10 flex items-center justify-center mx-auto mb-1 sm:mb-1.5 text-amber-400 shadow-[0_0_20px_rgba(245,158,11,0.2)]">
+            <DynamicIcon name={activeGroup.icon} className="w-4 h-4 sm:w-5 sm:h-5" />
           </div>
         ) : (
-          <div className="relative w-10 h-10 sm:w-12 sm:h-12 mx-auto mb-1.5 group/orbitlogo">
+          <div className="relative w-8 h-8 sm:w-12 sm:h-12 mx-auto mb-1 sm:mb-1.5 group/orbitlogo">
             <div className="w-full h-full rounded-xl border border-amber-500/40 bg-amber-500/10 flex items-center justify-center text-amber-400 shadow-[0_0_20px_rgba(245,158,11,0.2)]">
-              <Layers className="w-5 h-5" />
+              <Layers className="w-4 h-4 sm:w-5 sm:h-5" />
             </div>
             {onOpenLogoSettings && (
               <button
                 type="button"
-                onClick={onOpenLogoSettings}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenLogoSettings();
+                }}
                 title={
                   canEditLogo
                     ? 'Ganti Foto Logo OneStop Hub'
                     : 'Ganti Foto Logo OneStop Hub (Perlu Lead/Manager)'
                 }
                 aria-label="Ganti Foto Logo OneStop Hub"
-                className="absolute -bottom-1 -right-1 w-5 h-5 rounded-full bg-neutral-900 border border-amber-400/70 text-amber-300 hover:bg-amber-500 hover:text-neutral-950 flex items-center justify-center shadow transition-colors cursor-pointer"
+                className="absolute -bottom-1 -right-1 w-4 h-4 sm:w-5 sm:h-5 rounded-full bg-neutral-900 border border-amber-400/70 text-amber-300 hover:bg-amber-500 hover:text-neutral-950 flex items-center justify-center shadow transition-colors cursor-pointer"
               >
-                <Camera className="w-2.5 h-2.5" />
+                <Camera className="w-2 h-2 sm:w-2.5 sm:h-2.5" />
               </button>
             )}
           </div>
         )}
 
-        <h2 className="text-lg sm:text-2xl md:text-3xl font-extrabold tracking-tight leading-tight line-clamp-2 break-words">
+        <h2 className="text-sm sm:text-2xl md:text-3xl font-extrabold tracking-tight leading-tight line-clamp-2 break-words">
           <span className="text-white">{firstTitleWord}</span>
           {restTitleWords && (
             <span className="text-amber-400"> {restTitleWords}</span>
           )}
         </h2>
 
-        <p className="text-[11px] sm:text-xs font-medium text-neutral-300">
+        <p className="text-[10px] sm:text-xs font-medium text-neutral-300">
           One-stop <span className="text-amber-400">service hub</span>
         </p>
 
@@ -515,9 +588,11 @@ export const OrbitHubView: React.FC<OrbitHubViewProps> = ({
           </p>
         )}
 
-        <p className="text-[10px] font-mono text-neutral-400 pt-1">
+        <p className="text-[9px] sm:text-[10px] font-mono text-neutral-400 pt-0.5 sm:pt-1 leading-tight">
           {orbitItems.length === 0
             ? 'Belum ada pintasan'
+            : isTouchInput || isCompactStage
+            ? 'Ketuk ikon untuk detail'
             : 'Arahkan kursor · ← → / 1–9 + Enter'}
         </p>
       </div>
@@ -526,14 +601,14 @@ export const OrbitHubView: React.FC<OrbitHubViewProps> = ({
   const renderHubEmblem = () => {
     if (activeGroup && isImageIcon(activeGroup.icon)) {
       return (
-        <div className="w-11 h-11 rounded-xl border border-amber-500/60 bg-neutral-900/95 overflow-hidden shadow-[0_0_24px_rgba(245,158,11,0.35)]">
+        <div className="w-9 h-9 sm:w-11 sm:h-11 rounded-xl border border-amber-500/60 bg-neutral-900/95 overflow-hidden shadow-[0_0_24px_rgba(245,158,11,0.35)]">
           <img src={activeGroup.icon} alt={activeGroup.name} className="w-full h-full object-cover" />
         </div>
       );
     }
     if (customLogo?.src && !logoError) {
       return (
-        <div className="w-11 h-11 rounded-xl border border-amber-500/55 bg-neutral-900/95 overflow-hidden shadow-[0_0_24px_rgba(245,158,11,0.3)]">
+        <div className="w-9 h-9 sm:w-11 sm:h-11 rounded-xl border border-amber-500/55 bg-neutral-900/95 overflow-hidden shadow-[0_0_24px_rgba(245,158,11,0.3)]">
           <img
             src={customLogo.src}
             alt="OneStop Hub Engineering"
@@ -545,25 +620,33 @@ export const OrbitHubView: React.FC<OrbitHubViewProps> = ({
     }
     if (activeGroup) {
       return (
-        <div className="w-11 h-11 rounded-xl border border-amber-500/50 bg-neutral-950/95 flex items-center justify-center text-amber-400 shadow-[0_0_24px_rgba(245,158,11,0.3)]">
-          <DynamicIcon name={activeGroup.icon} className="w-5 h-5" />
+        <div className="w-9 h-9 sm:w-11 sm:h-11 rounded-xl border border-amber-500/50 bg-neutral-950/95 flex items-center justify-center text-amber-400 shadow-[0_0_24px_rgba(245,158,11,0.3)]">
+          <DynamicIcon name={activeGroup.icon} className="w-4 h-4 sm:w-5 sm:h-5" />
         </div>
       );
     }
     return (
-      <div className="w-11 h-11 rounded-xl border border-amber-500/50 bg-neutral-950/95 flex items-center justify-center text-amber-400 shadow-[0_0_24px_rgba(245,158,11,0.3)]">
-        <Layers className="w-5 h-5" />
+      <div className="w-9 h-9 sm:w-11 sm:h-11 rounded-xl border border-amber-500/50 bg-neutral-950/95 flex items-center justify-center text-amber-400 shadow-[0_0_24px_rgba(245,158,11,0.3)]">
+        <Layers className="w-4 h-4 sm:w-5 sm:h-5" />
       </div>
     );
   };
 
   return (
     <div
+      onPointerDown={(e) => {
+        const touchLike = e.pointerType !== 'mouse';
+        lastPointerTypeRef.current = e.pointerType;
+        if (touchLike !== isTouchInput) {
+          setIsTouchInput(touchLike);
+        }
+      }}
       onMouseLeave={() => {
+        if (lastPointerTypeRef.current !== 'mouse') return;
         setInspectedItem(null);
         setIsOrbitExpanded(false);
       }}
-      className="relative overflow-hidden rounded-[28px] sm:rounded-[34px] bg-[#08080a] border border-amber-500/45 shadow-[0_0_55px_rgba(245,158,11,0.14)] px-4 py-5 sm:px-8 sm:py-7 text-neutral-100 select-none"
+      className="relative overflow-hidden rounded-[24px] sm:rounded-[34px] bg-[#08080a] border border-amber-500/45 shadow-[0_0_55px_rgba(245,158,11,0.14)] px-3 py-4 sm:px-8 sm:py-7 text-neutral-100 select-none touch-manipulation"
     >
       {/* Warm Corner Ambient Glow matching reference aesthetic */}
       <div
@@ -577,7 +660,7 @@ export const OrbitHubView: React.FC<OrbitHubViewProps> = ({
       {/* Corner Halftone Dot Matrices (Top-Right & Bottom-Left) */}
       <div
         aria-hidden="true"
-        className="absolute top-6 right-6 w-20 h-20 opacity-30 pointer-events-none hidden sm:block"
+        className="absolute top-4 right-4 sm:top-6 sm:right-6 w-12 h-12 sm:w-20 sm:h-20 opacity-25 sm:opacity-30 pointer-events-none"
         style={{
           backgroundImage: 'radial-gradient(rgba(245, 158, 11, 0.75) 1.5px, transparent 1.5px)',
           backgroundSize: '10px 10px',
@@ -585,7 +668,7 @@ export const OrbitHubView: React.FC<OrbitHubViewProps> = ({
       />
       <div
         aria-hidden="true"
-        className="absolute bottom-6 left-6 w-20 h-20 opacity-30 pointer-events-none hidden sm:block"
+        className="absolute bottom-4 left-4 sm:bottom-6 sm:left-6 w-12 h-12 sm:w-20 sm:h-20 opacity-25 sm:opacity-30 pointer-events-none"
         style={{
           backgroundImage: 'radial-gradient(rgba(245, 158, 11, 0.75) 1.5px, transparent 1.5px)',
           backgroundSize: '10px 10px',
@@ -666,201 +749,8 @@ export const OrbitHubView: React.FC<OrbitHubViewProps> = ({
         </div>
       </div>
 
-      {/* Mobile (< sm): Tap center hub to spread gathered icons cleanly */}
-      <div className="sm:hidden relative z-10 space-y-5 py-2">
-        <div
-          role="button"
-          tabIndex={0}
-          onClick={() => {
-            if (!isOrbitExpanded) {
-              handleExpandOrbit();
-            } else {
-              setIsOrbitExpanded(false);
-            }
-          }}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' || e.key === ' ') {
-              e.preventDefault();
-              if (!isOrbitExpanded) {
-                handleExpandOrbit();
-              } else {
-                setIsOrbitExpanded(false);
-              }
-            }
-          }}
-          className="mx-auto max-w-sm rounded-2xl border border-amber-500/30 bg-neutral-900/75 px-4 py-4 text-center flex flex-col items-center justify-center cursor-pointer"
-        >
-          {!isOrbitExpanded && orbitItems.length > 0 ? (
-            <div className="space-y-3 py-2 w-full flex flex-col items-center">
-              <div className="relative w-28 h-28 flex items-center justify-center">
-                {orbitItems.slice(0, 8).map((item, idx, arr) => {
-                  const angle = (idx / arr.length) * 2 * Math.PI - Math.PI / 2;
-                  const cx = arr.length <= 1 ? 0 : Math.cos(angle) * 34;
-                  const cy = arr.length <= 1 ? 0 : Math.sin(angle) * 34;
-                  return (
-                    <div
-                      key={item.id}
-                      style={{ transform: `translate(${cx}px, ${cy}px)` }}
-                      className="absolute w-8 h-8 rounded-xl border border-amber-500/40 bg-neutral-900/95 flex items-center justify-center shadow-[0_0_12px_rgba(245,158,11,0.22)]"
-                    >
-                      <DynamicIcon
-                        name={isImageIcon(item.iconValue) ? 'Globe' : item.iconValue || 'Globe'}
-                        className="w-4 h-4 text-amber-400"
-                      />
-                    </div>
-                  );
-                })}
-                <div className="relative z-10">{renderHubEmblem()}</div>
-              </div>
-              <div>
-                <h2 className="text-lg font-extrabold tracking-tight">
-                  <span className="text-white">{firstTitleWord}</span>
-                  {restTitleWords && <span className="text-amber-400"> {restTitleWords}</span>}
-                </h2>
-                <p className="text-[11px] font-mono text-amber-400/90 mt-1">
-                  Ketuk bagian tengah untuk menyebar {orbitItems.length} pintasan
-                </p>
-              </div>
-            </div>
-          ) : (
-            renderCenterHud()
-          )}
-        </div>
-
-        <AnimatePresence>
-          {isOrbitExpanded && orbitItems.length > 0 && (
-            <motion.div
-              initial={shouldReduceMotion ? { opacity: 0 } : { opacity: 0, scale: 0.78, y: -24 }}
-              animate={{ opacity: 1, scale: 1, y: 0 }}
-              exit={shouldReduceMotion ? { opacity: 0 } : { opacity: 0, scale: 0.8, y: -20 }}
-              transition={{ type: 'spring', stiffness: 300, damping: 24 }}
-              className="grid grid-cols-3 gap-3"
-            >
-              {orbitItems.map((item, index) => {
-                const isSelected = activeShortcut?.id === item.id;
-                const isDirectory = item.type === 'directory';
-                const customPhotoKey = `${item.id}:${item.iconValue || ''}`;
-                const hasCustomPhoto =
-                  item.iconType === 'custom' &&
-                  isImageIcon(item.iconValue) &&
-                  !failedCustomPhotos[customPhotoKey];
-                const favicon =
-                  item.iconType === 'favicon' && !failedFavicons[item.id]
-                    ? getFaviconUrl(item.url)
-                    : null;
-
-                return (
-                  <motion.button
-                    key={item.id}
-                    type="button"
-                    initial={shouldReduceMotion ? false : { opacity: 0, scale: 0.6 }}
-                    animate={{ opacity: 1, scale: 1 }}
-                    transition={{
-                      type: 'spring',
-                      stiffness: 320,
-                      damping: 22,
-                      delay: shouldReduceMotion ? 0 : index * 0.025,
-                    }}
-                    onClick={() => {
-                      setInspectedItem(item);
-                      onLaunch(item);
-                    }}
-                    title={`${item.title} — ${item.url}`}
-                    className={`relative flex flex-col items-center p-2.5 rounded-2xl border transition-all cursor-pointer min-w-0 ${
-                      isSelected
-                        ? 'bg-amber-500/20 border-amber-400 shadow-[0_0_20px_rgba(245,158,11,0.35)]'
-                        : 'bg-neutral-900/80 border-amber-500/30 hover:border-amber-400'
-                    }`}
-                  >
-                    <div className="relative w-11 h-11 flex items-center justify-center mb-1.5">
-                      <svg
-                        aria-hidden="true"
-                        viewBox="0 0 48 48"
-                        className="absolute inset-0 w-full h-full -rotate-90 pointer-events-none"
-                      >
-                        <circle
-                          cx="24"
-                          cy="24"
-                          r="21"
-                          fill="none"
-                          stroke="rgba(245, 158, 11, 0.18)"
-                          strokeWidth="1.5"
-                          strokeDasharray="2 3"
-                        />
-                        <motion.circle
-                          cx="24"
-                          cy="24"
-                          r="21"
-                          fill="none"
-                          stroke={isSelected ? '#fde68a' : '#f59e0b'}
-                          strokeWidth="2"
-                          strokeLinecap="round"
-                          strokeDasharray={2 * Math.PI * 21}
-                          initial={{
-                            strokeDashoffset: shouldReduceMotion ? 0 : 2 * Math.PI * 21,
-                          }}
-                          animate={{ strokeDashoffset: 0 }}
-                          transition={{
-                            duration: shouldReduceMotion ? 0 : 1.6,
-                            delay: shouldReduceMotion ? 0 : 0.12 + index * 0.03,
-                            ease: [0.22, 1, 0.36, 1],
-                          }}
-                        />
-                      </svg>
-                      <div className="w-9 h-9 rounded-xl overflow-hidden flex items-center justify-center bg-neutral-950/75">
-                        {hasCustomPhoto ? (
-                          <img
-                            src={item.iconValue}
-                            alt={item.title}
-                            onError={() =>
-                              setFailedCustomPhotos((prev) => ({
-                                ...prev,
-                                [customPhotoKey]: true,
-                              }))
-                            }
-                            className="w-full h-full object-cover"
-                          />
-                        ) : isDirectory ? (
-                          <HardDrive className="w-4 h-4 text-amber-400 stroke-[1.75]" />
-                        ) : favicon ? (
-                          <img
-                            src={favicon}
-                            alt={item.title}
-                            referrerPolicy="no-referrer"
-                            onError={() =>
-                              setFailedFavicons((prev) => ({ ...prev, [item.id]: true }))
-                            }
-                            className="w-5 h-5 object-contain rounded"
-                          />
-                        ) : (
-                          <DynamicIcon
-                            name={isImageIcon(item.iconValue) ? 'Globe' : item.iconValue || 'Globe'}
-                            className="w-4 h-4 text-amber-400 stroke-[1.75]"
-                          />
-                        )}
-                      </div>
-                    </div>
-                    <span className="w-full text-[11px] font-medium text-neutral-200 truncate text-center leading-tight">
-                      {item.title}
-                    </span>
-                    {item.isPinned && (
-                      <span
-                        title="Tersemat"
-                        className="absolute top-1.5 right-1.5 w-3.5 h-3.5 rounded-full bg-amber-500 text-neutral-950 flex items-center justify-center shadow"
-                      >
-                        <Pin className="w-2 h-2 fill-current" />
-                      </span>
-                    )}
-                  </motion.button>
-                );
-              })}
-            </motion.div>
-          )}
-        </AnimatePresence>
-      </div>
-
-      {/* Tablet & Desktop (sm+): Center-Gathered Orbital Stage that Spreads Outward when Cursor Enters Center */}
-      <div className="hidden sm:flex relative z-10 items-center justify-center py-6">
+      {/* Unified Responsive Orbital Stage (Phones, Tablets & Desktops): Center-Gathered -> Tap/Hover Center Spreads Outward -> 2-Turn Orbit Spin */}
+      <div className="flex relative z-10 items-center justify-center py-2 sm:py-6">
         <div
           ref={stageRef}
           onClick={() => {
@@ -870,7 +760,7 @@ export const OrbitHubView: React.FC<OrbitHubViewProps> = ({
               setIsOrbitExpanded(false);
             }
           }}
-          className="relative w-[560px] h-[560px] md:w-[660px] md:h-[660px] lg:w-[720px] lg:h-[720px] flex items-center justify-center"
+          className="relative w-[min(calc(100vw-3.5rem),370px)] h-[min(calc(100vw-3.5rem),370px)] sm:w-[560px] sm:h-[560px] md:w-[660px] md:h-[660px] lg:w-[720px] lg:h-[720px] flex items-center justify-center touch-manipulation"
         >
           {/* Decorative Circular Orbit Rings (contracted while gathered, bloom outward when expanded) */}
           <motion.div
@@ -907,21 +797,29 @@ export const OrbitHubView: React.FC<OrbitHubViewProps> = ({
               opacity: isOrbitExpanded ? 0.9 : 0.55,
             }}
             transition={{ duration: 0.4, ease: 'easeOut' }}
-            className="absolute w-52 h-52 md:w-64 md:h-64 rounded-full bg-amber-500/10 blur-2xl pointer-events-none"
+            className="absolute w-32 h-32 sm:w-52 sm:h-52 md:w-64 md:h-64 rounded-full bg-amber-500/10 blur-2xl pointer-events-none"
           />
 
-          {/* Center Trigger Hitbox & HUD (hovering center spreads icons outward) */}
+          {/* Center Trigger Hitbox & HUD (hovering or tapping center spreads icons outward) */}
           <div
-            onMouseEnter={handleExpandOrbit}
+            onMouseEnter={() => {
+              if (lastPointerTypeRef.current === 'mouse') {
+                handleExpandOrbit();
+              }
+            }}
             onFocus={handleExpandOrbit}
             onClick={(e) => {
               e.stopPropagation();
-              handleExpandOrbit();
+              if (!isOrbitExpanded) {
+                handleExpandOrbit();
+              } else if (lastPointerTypeRef.current !== 'mouse' && !activeShortcut) {
+                setIsOrbitExpanded(false);
+              }
             }}
             className={`relative z-30 flex flex-col items-center justify-center text-center transition-all duration-300 ${
               isOrbitExpanded
-                ? 'w-[205px] md:w-[240px] max-h-[215px] px-3 py-2.5 rounded-2xl bg-[#08080a]/80 backdrop-blur-xs border border-amber-500/15'
-                : 'w-[240px] h-[255px] md:w-[270px] md:h-[280px] rounded-full cursor-pointer'
+                ? 'w-[130px] max-h-[148px] px-2 py-2 sm:w-[205px] md:w-[240px] sm:max-h-[215px] sm:px-3 sm:py-2.5 rounded-2xl bg-[#08080a]/85 backdrop-blur-xs border border-amber-500/20'
+                : 'w-[152px] h-[168px] sm:w-[240px] sm:h-[255px] md:w-[270px] md:h-[280px] rounded-full cursor-pointer'
             }`}
           >
             {isOrbitExpanded ? (
@@ -939,22 +837,34 @@ export const OrbitHubView: React.FC<OrbitHubViewProps> = ({
                 key="collapsed-core"
                 initial={shouldReduceMotion ? { opacity: 0 } : { opacity: 0, scale: 0.95 }}
                 animate={{ opacity: 1, scale: 1 }}
-                className="relative flex flex-col items-center justify-end h-full pb-1 pointer-events-none"
+                className="relative flex flex-col items-center justify-end h-full pb-0.5 sm:pb-1 pointer-events-none"
               >
+                {/* Subtle pulsing core halo for immediate visual affordance on HP & desktop */}
+                {!shouldReduceMotion && (
+                  <motion.div
+                    aria-hidden="true"
+                    animate={{ scale: [0.92, 1.12, 0.92], opacity: [0.3, 0.65, 0.3] }}
+                    transition={{ duration: 2.6, repeat: Infinity, ease: 'easeInOut' }}
+                    className="absolute top-[42%] left-1/2 -translate-x-1/2 -translate-y-1/2 w-14 h-14 sm:w-20 sm:h-20 rounded-full border border-amber-400/35"
+                  />
+                )}
+
                 {/* Center Hub Emblem positioned cleanly in the core */}
                 <div className="absolute top-[42%] left-1/2 -translate-x-1/2 -translate-y-1/2">
                   {renderHubEmblem()}
                 </div>
 
                 {/* Prompt cleanly positioned below the gathered icon cluster */}
-                <div className="mt-auto px-3 py-1.5 rounded-xl bg-[#08080a]/90 border border-amber-500/30 backdrop-blur-xs shadow-[0_8px_20px_rgba(0,0,0,0.6)]">
-                  <p className="text-xs font-extrabold tracking-tight text-white">
+                <div className="mt-auto px-2.5 py-1 sm:px-3 sm:py-1.5 rounded-xl bg-[#08080a]/90 border border-amber-500/30 backdrop-blur-xs shadow-[0_8px_20px_rgba(0,0,0,0.6)]">
+                  <p className="text-[11px] sm:text-xs font-extrabold tracking-tight text-white">
                     {firstTitleWord}{' '}
                     {restTitleWords && <span className="text-amber-400">{restTitleWords}</span>}
                   </p>
-                  <p className="text-[10px] font-mono text-amber-400/90 mt-0.5 whitespace-nowrap">
+                  <p className="text-[9px] sm:text-[10px] font-mono text-amber-400/90 mt-0.5 whitespace-nowrap">
                     {orbitItems.length === 0
                       ? 'Belum ada pintasan'
+                      : isTouchInput || isCompactStage
+                      ? 'Ketuk bagian tengah'
                       : 'Arahkan kursor ke tengah'}
                   </p>
                 </div>
@@ -973,8 +883,10 @@ export const OrbitHubView: React.FC<OrbitHubViewProps> = ({
                 (activeOrbitIndex / orbitItems.length) * 2 * Math.PI - Math.PI / 2;
               const cx = stageSize / 2;
               const cy = stageSize / 2;
-              const innerStartR = Math.min(108, expandedRadiusPx * 0.44);
-              const targetEndR = Math.max(innerStartR + 14, expandedRadiusPx - 35);
+              const hudBoundaryCap = isCompactStage ? 64 : 108;
+              const iconBoundaryPad = isCompactStage ? 23 : 35;
+              const innerStartR = Math.min(hudBoundaryCap, expandedRadiusPx * 0.44);
+              const targetEndR = Math.max(innerStartR + 10, expandedRadiusPx - iconBoundaryPad);
               const x1 = cx + Math.cos(targetAngle) * innerStartR;
               const y1 = cy + Math.sin(targetAngle) * innerStartR;
               const x2 = cx + Math.cos(targetAngle) * targetEndR;
@@ -1064,7 +976,7 @@ export const OrbitHubView: React.FC<OrbitHubViewProps> = ({
               const expandedX = Math.cos(angle) * expandedRadiusPx;
               const expandedY = Math.sin(angle) * expandedRadiusPx;
               const gatheredX = Math.cos(angle) * gatheredRadiusPx;
-              const gatheredY = Math.sin(angle) * gatheredRadiusPx - 20;
+              const gatheredY = Math.sin(angle) * gatheredRadiusPx + gatheredOffsetY;
               const gatheredRotate = ((index % 5) - 2) * 3.5;
 
               const isSelected = activeShortcut?.id === item.id;
@@ -1145,7 +1057,7 @@ export const OrbitHubView: React.FC<OrbitHubViewProps> = ({
                           scale: !isOrbitExpanded ? 0.85 : isSelected ? 1.12 : 1,
                         }}
                         transition={{ duration: 0.25, ease: 'easeOut' }}
-                        className="absolute -inset-2 w-[calc(100%+16px)] h-[calc(100%+16px)] -rotate-90 pointer-events-none"
+                        className="absolute -inset-1.5 w-[calc(100%+12px)] h-[calc(100%+12px)] sm:-inset-2 sm:w-[calc(100%+16px)] sm:h-[calc(100%+16px)] -rotate-90 pointer-events-none"
                       >
                         {/* Segmented HUD calibration track */}
                         <circle
@@ -1206,9 +1118,12 @@ export const OrbitHubView: React.FC<OrbitHubViewProps> = ({
                             ? undefined
                             : { rotate: isOrbitExpanded ? 0 : gatheredRotate }
                         }
+                        whileTap={shouldReduceMotion ? undefined : { scale: 0.92 }}
                         transition={{ type: 'spring', stiffness: 260, damping: 22 }}
                         onMouseEnter={() => {
-                          if (isOrbitExpanded) handleInspectShortcut(item, index);
+                          if (isOrbitExpanded && lastPointerTypeRef.current === 'mouse') {
+                            handleInspectShortcut(item, index);
+                          }
                         }}
                         onFocus={() => {
                           if (isOrbitExpanded) handleInspectShortcut(item, index);
@@ -1219,17 +1134,23 @@ export const OrbitHubView: React.FC<OrbitHubViewProps> = ({
                             handleExpandOrbit();
                             return;
                           }
+                          // On touch devices (HP): first tap locks radar beam & previews in HUD;
+                          // second tap on the already-selected icon launches it.
+                          if (lastPointerTypeRef.current !== 'mouse' && activeShortcut?.id !== item.id) {
+                            handleInspectShortcut(item, index);
+                            return;
+                          }
                           setInspectedItem(item);
                           onLaunch(item);
                         }}
                         title={`${item.title} — ${item.url}`}
-                        className={`relative w-12 h-12 md:w-14 md:h-14 rounded-2xl flex items-center justify-center transition-all duration-200 cursor-pointer ${
+                        className={`relative w-9 h-9 sm:w-12 sm:h-12 md:w-14 md:h-14 rounded-xl sm:rounded-2xl flex items-center justify-center transition-all duration-200 cursor-pointer ${
                           isSelected
                             ? 'bg-amber-500/20 border-2 border-amber-400 scale-110 shadow-[0_0_28px_rgba(245,158,11,0.55)]'
                             : 'bg-neutral-900/95 border border-amber-500/40 hover:border-amber-400 hover:bg-amber-500/15 hover:scale-110 hover:shadow-[0_0_24px_rgba(245,158,11,0.4)]'
                         }`}
                       >
-                        <div className="w-full h-full rounded-[14px] overflow-hidden flex items-center justify-center">
+                        <div className="w-full h-full rounded-[10px] sm:rounded-[14px] overflow-hidden flex items-center justify-center">
                           {hasCustomPhoto ? (
                             <img
                               src={item.iconValue}
@@ -1243,7 +1164,7 @@ export const OrbitHubView: React.FC<OrbitHubViewProps> = ({
                               className="w-full h-full object-cover"
                             />
                           ) : isDirectory ? (
-                            <HardDrive className="w-6 h-6 md:w-7 md:h-7 text-amber-400 stroke-[1.75]" />
+                            <HardDrive className="w-4 h-4 sm:w-6 sm:h-6 md:w-7 md:h-7 text-amber-400 stroke-[1.75]" />
                           ) : favicon ? (
                             <img
                               src={favicon}
@@ -1252,12 +1173,12 @@ export const OrbitHubView: React.FC<OrbitHubViewProps> = ({
                               onError={() =>
                                 setFailedFavicons((prev) => ({ ...prev, [item.id]: true }))
                               }
-                              className="w-6 h-6 md:w-7 md:h-7 object-contain rounded"
+                              className="w-4 h-4 sm:w-6 sm:h-6 md:w-7 md:h-7 object-contain rounded"
                             />
                           ) : (
                             <DynamicIcon
                               name={isImageIcon(item.iconValue) ? 'Globe' : item.iconValue || 'Globe'}
-                              className="w-6 h-6 md:w-7 md:h-7 text-amber-400 stroke-[1.75] group-hover:text-amber-300"
+                              className="w-4 h-4 sm:w-6 sm:h-6 md:w-7 md:h-7 text-amber-400 stroke-[1.75] group-hover:text-amber-300"
                             />
                           )}
                         </div>
@@ -1265,7 +1186,7 @@ export const OrbitHubView: React.FC<OrbitHubViewProps> = ({
                         {index < 9 && isOrbitExpanded && (
                           <span
                             title={`Tekan ${index + 1} untuk menyorot, Enter untuk buka`}
-                            className={`absolute -top-1 -left-1 z-10 w-4 h-4 rounded-md text-[9px] font-mono font-bold tabular-nums flex items-center justify-center border shadow transition-colors ${
+                            className={`hidden sm:flex absolute -top-1 -left-1 z-10 w-4 h-4 rounded-md text-[9px] font-mono font-bold tabular-nums items-center justify-center border shadow transition-colors ${
                               isSelected
                                 ? 'bg-amber-400 border-amber-200 text-neutral-950'
                                 : 'bg-neutral-950/90 border-amber-500/45 text-amber-300/90'
@@ -1278,9 +1199,9 @@ export const OrbitHubView: React.FC<OrbitHubViewProps> = ({
                         {item.isPinned && isOrbitExpanded && (
                           <span
                             title="Tersemat"
-                            className="absolute -top-1 -right-1 z-10 w-3.5 h-3.5 rounded-full bg-amber-500 text-neutral-950 flex items-center justify-center shadow"
+                            className="absolute -top-1 -right-1 z-10 w-3 h-3 sm:w-3.5 sm:h-3.5 rounded-full bg-amber-500 text-neutral-950 flex items-center justify-center shadow"
                           >
-                            <Pin className="w-2 h-2 fill-current" />
+                            <Pin className="w-1.5 h-1.5 sm:w-2 sm:h-2 fill-current" />
                           </span>
                         )}
                       </motion.button>
@@ -1295,7 +1216,7 @@ export const OrbitHubView: React.FC<OrbitHubViewProps> = ({
                         duration: 0.16,
                         delay: isOrbitExpanded && !shouldReduceMotion ? 0.1 + index * 0.018 : 0,
                       }}
-                      className={`mt-2 px-1.5 py-0.5 rounded-md bg-[#08080a]/90 text-[11px] font-medium max-w-[84px] md:max-w-[100px] truncate text-center leading-tight transition-colors ${
+                      className={`mt-1 sm:mt-2 px-1 sm:px-1.5 py-0.5 rounded-md bg-[#08080a]/90 text-[9px] sm:text-[11px] font-medium max-w-[60px] sm:max-w-[84px] md:max-w-[100px] truncate text-center leading-tight transition-colors ${
                         isSelected
                           ? 'text-amber-300 font-semibold'
                           : 'text-neutral-300 group-hover:text-white'
@@ -1326,10 +1247,15 @@ export const OrbitHubView: React.FC<OrbitHubViewProps> = ({
                 !failedCustomPhotos[customPhotoKey];
 
               return (
-                <button
+                <motion.button
                   key={item.id}
                   type="button"
-                  onMouseEnter={() => handleInspectShortcut(item, maxOrbitCount + overflowIndex)}
+                  whileTap={shouldReduceMotion ? undefined : { scale: 0.96 }}
+                  onMouseEnter={() => {
+                    if (lastPointerTypeRef.current === 'mouse') {
+                      handleInspectShortcut(item, maxOrbitCount + overflowIndex);
+                    }
+                  }}
                   onFocus={() => handleInspectShortcut(item, maxOrbitCount + overflowIndex)}
                   onClick={() => onLaunch(item)}
                   className="flex items-center gap-2 p-2 rounded-xl border border-amber-500/25 bg-neutral-900/75 hover:bg-amber-500/15 hover:border-amber-400 text-left transition-colors cursor-pointer min-w-0"
@@ -1355,7 +1281,7 @@ export const OrbitHubView: React.FC<OrbitHubViewProps> = ({
                     />
                   )}
                   <span className="text-xs text-neutral-200 truncate">{item.title}</span>
-                </button>
+                </motion.button>
               );
             })}
           </div>
