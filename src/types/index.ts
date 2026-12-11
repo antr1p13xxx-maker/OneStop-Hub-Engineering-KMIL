@@ -30,11 +30,40 @@ export interface ShortcutGroup {
 
 export type WorkspaceScopeMode = 'shared' | 'personal' | 'custom';
 
+export type WorkspaceAccessMode = 'open' | 'restricted';
+
 export interface WorkspaceSummary {
   id: string;
   name: string;
   visibility: 'shared' | 'private';
+  accessMode?: WorkspaceAccessMode;
   ownerId: string;
+}
+
+export type WorkspaceAccessStatus = 'active' | 'revoked';
+
+export interface WorkspaceAccessEntry {
+  id: string;
+  email: string;
+  displayName?: string;
+  appRole: UserRole;
+  status: WorkspaceAccessStatus;
+  linkedUid?: string;
+  addedByUid: string;
+  addedByEmail?: string;
+  updatedByName?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface WorkspaceMemberEntry {
+  uid: string;
+  displayName: string;
+  photoURL?: string;
+  role: 'owner' | 'editor' | 'member';
+  appRole: UserRole;
+  joinedAt: number;
+  updatedAt: number;
 }
 
 export interface WorkspacePresenceMember {
@@ -77,7 +106,6 @@ export interface RoleConfig {
   name: string;
   description: string;
   badgeColor: string;
-  requiresPassword: boolean;
 }
 
 export interface RolePermissions {

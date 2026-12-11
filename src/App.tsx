@@ -25,6 +25,8 @@ import {
   Layers,
   Users,
   Share2,
+  Lock,
+  LogOut,
 } from 'lucide-react';
 import { onAuthStateChanged, User } from 'firebase/auth';
 import {
@@ -38,6 +40,10 @@ import {
   CustomLogoConfig,
   UiStyle,
   SortOption,
+  WorkspaceAccessEntry,
+  WorkspaceAccessMode,
+  WorkspaceAccessStatus,
+  WorkspaceMemberEntry,
   WorkspacePresenceMember,
   WorkspaceSummary,
 } from './types';
@@ -78,8 +84,8 @@ import {
   resetAllData,
 } from './services/storage';
 import {
-  getStoredRole,
-  saveStoredRole,
+  clearLegacyStoredRole,
+  isPrimaryManagerEmail,
   ROLE_CONFIGS,
   ROLE_PERMISSIONS,
 } from './services/auth';
@@ -101,6 +107,15 @@ import {
   subscribeToSettings,
   subscribeToUserPreferences,
   subscribeToWorkspacePresence,
+  subscribeToWorkspaceMeta,
+  subscribeToMyWorkspaceAccess,
+  subscribeToWorkspaceAccessList,
+  subscribeToWorkspaceMembers,
+  upsertWorkspaceAccessEntry,
+  removeWorkspaceAccessEntry,
+  updateWorkspaceMemberRole,
+  removeWorkspaceMember,
+  updateWorkspaceAccessMode,
   upsertWorkspacePresence,
   removeWorkspacePresence,
   refreshWorkspaceFromServer,
@@ -117,6 +132,8 @@ import {
   replaceWorkspaceDataInFirestore,
   getActorDisplayName,
   formatFirestoreErrorForUser,
+  WorkspaceAccessDeniedError,
+  WorkspaceAccessDeniedReason,
   SnapshotSyncMeta,
   RemoteChangeSummary,
   UserPreferencesPayload,
@@ -193,6 +210,13 @@ export default function App() {
   const [activeWorkspaceId, setActiveWorkspaceId] = useState<string>(() => getStoredActiveWorkspaceId());
   const [activeWorkspaceSummary, setActiveWorkspaceSummary] = useState<WorkspaceSummary | null>(null);
   const [presenceMembers, setPresenceMembers] = useState<WorkspacePresenceMember[]>([]);
+  const [accessListEntries, setAccessListEntries] = useState<WorkspaceAccessEntry[]>([]);
+  const [workspaceMembers, setWorkspaceMembers] = useState<WorkspaceMemberEntry[]>([]);
+  const [accessDeniedInfo, setAccessDeniedInfo] = useState<{
+    code: WorkspaceAccessDeniedReason;
+    message: string;
+  } | null>(null);
+  const [syncRetryNonce, setSyncRetryNonce] = useState(0);
   const [isSigningInGoogle, setIsSigningInGoogle] = useState<boolean>(false);
   const [isRefreshingCloud, setIsRefreshingCloud] = useState<boolean>(false);
   const [cloudSyncStatus, setCloudSyncStatus] = useState<CloudSyncStatus>('local');
@@ -285,7 +309,8 @@ export default function App() {
     setPreviousViewMode(storedView);
     setCardDensity(getStoredCardDensity());
     setSortBy(getStoredSortBy());
-    setCurrentRole(getStoredRole());
+    clearLegacyStoredRole();
+    setCurrentRole('viewer');
     setCustomLogo(getStoredCustomLogo());
 
     const introEnabled = isJarvisIntroEnabled();
@@ -312,6 +337,13 @@ export default function App() {
       setFirebaseUser(user);
       setIsAuthReady(true);
       if (!user) {
+        setCurrentRole('viewer');
+        currentRoleRef.current = 'viewer';
+        setAccessDeniedInfo(null);
+        setAccessListEntries([]);
+        setWorkspaceMembers([]);
+        setActiveWorkspaceSummary(null);
+        setPresenceMembers([]);
         setCloudError(null);
         setCloudSyncStatus('local');
       }
@@ -387,7 +419,30 @@ export default function App() {
     let unsubSettings: (() => void) | undefined;
     let unsubUserPrefs: (() => void) | undefined;
     let unsubPresence: (() => void) | undefined;
+    let unsubWorkspaceMeta: (() => void) | undefined;
+    let unsubMyAccess: (() => void) | undefined;
     let heartbeatTimer: number | undefined;
+
+    const cleanupWorkspaceListeners = () => {
+      if (heartbeatTimer !== undefined) {
+        window.clearInterval(heartbeatTimer);
+        heartbeatTimer = undefined;
+      }
+      unsubGroups?.();
+      unsubShortcuts?.();
+      unsubSettings?.();
+      unsubUserPrefs?.();
+      unsubPresence?.();
+      unsubWorkspaceMeta?.();
+      unsubMyAccess?.();
+      unsubGroups = undefined;
+      unsubShortcuts = undefined;
+      unsubSettings = undefined;
+      unsubUserPrefs = undefined;
+      unsubPresence = undefined;
+      unsubWorkspaceMeta = undefined;
+      unsubMyAccess = undefined;
+    };
 
     snapshotMetaRef.current = {
       groups: { fromCache: true, hasPendingWrites: false },
@@ -420,6 +475,18 @@ export default function App() {
 
     const handleSyncErr = (err: unknown) => {
       if (cancelled) return;
+      if (err instanceof WorkspaceAccessDeniedError) {
+        cleanupWorkspaceListeners();
+        setAccessDeniedInfo({ code: err.reason, message: err.message });
+        setCurrentRole('viewer');
+        currentRoleRef.current = 'viewer';
+        setShortcuts([]);
+        setGroups([]);
+        setPresenceMembers([]);
+        setCloudError(null);
+        setCloudSyncStatus('error');
+        return;
+      }
       const formatted = formatFirestoreErrorForUser(err);
       setCloudError(formatted);
       setCloudSyncStatus('error');
@@ -447,9 +514,23 @@ export default function App() {
       );
     };
 
+    const enforceAccessLost = (reason: WorkspaceAccessDeniedReason, message: string) => {
+      if (cancelled) return;
+      cleanupWorkspaceListeners();
+      setAccessDeniedInfo({ code: reason, message });
+      setCurrentRole('viewer');
+      currentRoleRef.current = 'viewer';
+      setShortcuts([]);
+      setGroups([]);
+      setPresenceMembers([]);
+      setCloudSyncStatus('error');
+      void removeWorkspacePresence(firebaseUser.uid, activeWorkspaceId);
+    };
+
     const startSync = async () => {
       try {
         setCloudError(null);
+        setAccessDeniedInfo(null);
         setCloudSyncStatus(navigator.onLine ? 'connecting' : 'offline');
 
         const serverState = await checkFirestoreServerConnectivity();
@@ -460,13 +541,20 @@ export default function App() {
 
         const actorName = getActorDisplayName(firebaseUser);
         await syncUserProfile(firebaseUser);
-        const { workspace } = await ensureWorkspaceAndMembership(
+        const { workspace, resolvedAppRole } = await ensureWorkspaceAndMembership(
           firebaseUser,
-          activeWorkspaceId,
-          currentRoleRef.current
+          activeWorkspaceId
         );
         if (cancelled) return;
+
+        let latestWorkspaceMeta = workspace;
+        let latestMyAccessEntry: WorkspaceAccessEntry | null = null;
+        const isPrimaryAdmin = isPrimaryManagerEmail(firebaseUser.email);
+        const isWorkspaceOwnerUser = workspace.ownerId === firebaseUser.uid;
+
         setActiveWorkspaceSummary(workspace);
+        setCurrentRole(resolvedAppRole);
+        currentRoleRef.current = resolvedAppRole;
 
         const personalPrefs = await bootstrapUserPreferences(firebaseUser.uid, {
           cardDensity: getStoredCardDensity(),
@@ -481,6 +569,7 @@ export default function App() {
         if (cancelled) return;
         applyUserPrefsState(personalPrefs);
 
+        const canSeedWorkspace = resolvedAppRole === 'lead' || resolvedAppRole === 'manager';
         const bootstrapStatus = await bootstrapInitialWorkspaceData(
           firebaseUser.uid,
           activeWorkspaceId,
@@ -490,7 +579,8 @@ export default function App() {
             ...personalPrefs,
             customLogo: getStoredCustomLogo(),
           },
-          actorName
+          actorName,
+          canSeedWorkspace
         );
         if (cancelled) return;
 
@@ -558,10 +648,82 @@ export default function App() {
           }
         );
 
+        unsubWorkspaceMeta = subscribeToWorkspaceMeta(
+          activeWorkspaceId,
+          (nextMeta) => {
+            if (cancelled) return;
+            latestWorkspaceMeta = nextMeta;
+            setActiveWorkspaceSummary(nextMeta);
+            if (
+              !isPrimaryAdmin &&
+              nextMeta.ownerId !== firebaseUser.uid &&
+              nextMeta.accessMode === 'restricted' &&
+              (!latestMyAccessEntry || latestMyAccessEntry.status !== 'active')
+            ) {
+              enforceAccessLost(
+                'WORKSPACE_ACCESS_RESTRICTED',
+                `Workspace "${nextMeta.name}" telah dialihkan ke Mode Terbatas oleh Manager. Email Anda (${firebaseUser.email || 'akun ini'}) belum terdaftar di daftar akses.`
+              );
+            }
+          },
+          () => {}
+        );
+
+        if (firebaseUser.email) {
+          unsubMyAccess = subscribeToMyWorkspaceAccess(
+            activeWorkspaceId,
+            firebaseUser.email,
+            (entry) => {
+              if (cancelled) return;
+              latestMyAccessEntry = entry;
+              if (isPrimaryAdmin || isWorkspaceOwnerUser) {
+                if (currentRoleRef.current !== 'manager') {
+                  currentRoleRef.current = 'manager';
+                  setCurrentRole('manager');
+                }
+                return;
+              }
+              if (entry?.status === 'revoked') {
+                enforceAccessLost(
+                  'WORKSPACE_ACCESS_REVOKED',
+                  `Akses akun Google Anda (${firebaseUser.email}) di workspace "${latestWorkspaceMeta.name}" telah dicabut oleh Manager Engineering.`
+                );
+                return;
+              }
+              if (!entry && latestWorkspaceMeta.accessMode === 'restricted') {
+                enforceAccessLost(
+                  'WORKSPACE_ACCESS_RESTRICTED',
+                  `Akses email Anda (${firebaseUser.email}) dihapus dari Mode Terbatas di workspace "${latestWorkspaceMeta.name}".`
+                );
+                return;
+              }
+              const nextRole: UserRole =
+                entry?.status === 'active' ? entry.appRole : 'viewer';
+              if (nextRole !== currentRoleRef.current) {
+                currentRoleRef.current = nextRole;
+                setCurrentRole(nextRole);
+                void upsertWorkspacePresence(
+                  firebaseUser,
+                  activeWorkspaceId,
+                  nextRole,
+                  typeof document !== 'undefined' && document.visibilityState === 'hidden'
+                    ? 'away'
+                    : 'online'
+                );
+                showToast({
+                  message: `Role Akses Diperbarui: ${ROLE_CONFIGS[nextRole].name}`,
+                  details: ROLE_CONFIGS[nextRole].description,
+                });
+              }
+            },
+            () => {}
+          );
+        }
+
         void upsertWorkspacePresence(
           firebaseUser,
           activeWorkspaceId,
-          currentRoleRef.current,
+          resolvedAppRole,
           typeof document !== 'undefined' && document.visibilityState === 'hidden' ? 'away' : 'online'
         );
 
@@ -596,20 +758,45 @@ export default function App() {
 
     return () => {
       cancelled = true;
-      if (heartbeatTimer !== undefined) {
-        window.clearInterval(heartbeatTimer);
-      }
       if (typeof document !== 'undefined') {
         document.removeEventListener('visibilitychange', handleVisibilityChange);
       }
-      unsubGroups?.();
-      unsubShortcuts?.();
-      unsubSettings?.();
-      unsubUserPrefs?.();
-      unsubPresence?.();
+      cleanupWorkspaceListeners();
       void removeWorkspacePresence(firebaseUser.uid, activeWorkspaceId);
     };
-  }, [isAuthReady, firebaseUser, activeWorkspaceId, applyUserPrefsState, showToast]);
+  }, [isAuthReady, firebaseUser, activeWorkspaceId, syncRetryNonce, applyUserPrefsState, showToast]);
+
+  // Manager-only live listeners for accessList & active members
+  useEffect(() => {
+    if (!isAuthReady || !firebaseUser || accessDeniedInfo) {
+      setAccessListEntries([]);
+      setWorkspaceMembers([]);
+      return;
+    }
+    const isManager =
+      currentRole === 'manager' || isPrimaryManagerEmail(firebaseUser.email);
+    if (!isManager) {
+      setAccessListEntries([]);
+      setWorkspaceMembers([]);
+      return;
+    }
+
+    const unsubAccessList = subscribeToWorkspaceAccessList(
+      activeWorkspaceId,
+      (entries) => setAccessListEntries(entries),
+      () => {}
+    );
+    const unsubMembers = subscribeToWorkspaceMembers(
+      activeWorkspaceId,
+      (members) => setWorkspaceMembers(members),
+      () => {}
+    );
+
+    return () => {
+      unsubAccessList();
+      unsubMembers();
+    };
+  }, [isAuthReady, firebaseUser, activeWorkspaceId, currentRole, accessDeniedInfo]);
 
   // Sync dynamic favicon with custom logo photo (restores default /icon.svg when cleared)
   useEffect(() => {
@@ -709,6 +896,9 @@ export default function App() {
         // Ignore history update error
       }
     }
+    setAccessDeniedInfo(null);
+    setAccessListEntries([]);
+    setWorkspaceMembers([]);
     setPresenceMembers([]);
     setActiveWorkspaceSummary(null);
     setSelectedGroupFilter('all');
@@ -767,13 +957,20 @@ export default function App() {
         await removeWorkspacePresence(firebaseUser.uid, activeWorkspaceId);
       }
       await signOutFirebase();
+      setCurrentRole('viewer');
+      currentRoleRef.current = 'viewer';
+      setAccessDeniedInfo(null);
+      setAccessListEntries([]);
+      setWorkspaceMembers([]);
       setPresenceMembers([]);
       setActiveWorkspaceSummary(null);
+      setShortcuts(getStoredShortcuts());
+      setGroups(getStoredGroups());
       setCloudSyncStatus('local');
       setLastSyncedAt(null);
       showToast({
         message: 'Keluar dari Akun Google Firebase',
-        details: 'Aplikasi beralih ke penyimpanan lokal browser.',
+        details: 'Aplikasi beralih ke penyimpanan lokal browser (Mode Viewer).',
       });
     } catch (err) {
       setCloudError(formatFirestoreErrorForUser(err));
@@ -895,16 +1092,61 @@ export default function App() {
     });
   }, [showToast]);
 
-  // Change user role
-  const handleRoleChanged = (newRole: UserRole) => {
-    setCurrentRole(newRole);
-    saveStoredRole(newRole);
-    if (firebaseUser) {
-      void upsertWorkspacePresence(firebaseUser, activeWorkspaceId, newRole, 'online');
-    }
+  // Manager Access & Role Management Handlers (Email-based RBAC)
+  const handleUpsertAccessEntry = async (params: {
+    email: string;
+    displayName?: string;
+    appRole: UserRole;
+    status: WorkspaceAccessStatus;
+    linkedUid?: string;
+  }) => {
+    if (!firebaseUser) return;
+    await upsertWorkspaceAccessEntry(firebaseUser, activeWorkspaceId, params);
     showToast({
-      message: `Peran berhasil diubah: ${ROLE_CONFIGS[newRole].name}`,
-      details: ROLE_CONFIGS[newRole].description,
+      message: `Izin Akses Diperbarui (${params.email})`,
+      details:
+        params.status === 'revoked'
+          ? 'Akses masuk akun tersebut telah diblokir.'
+          : `Role akses ditetapkan ke ${ROLE_CONFIGS[params.appRole].name}.`,
+    });
+  };
+
+  const handleRemoveAccessEntry = async (entry: WorkspaceAccessEntry) => {
+    if (!firebaseUser) return;
+    await removeWorkspaceAccessEntry(activeWorkspaceId, entry, firebaseUser.email);
+    showToast({
+      message: `Email ${entry.email} Dihapus dari Daftar Akses`,
+    });
+  };
+
+  const handleUpdateAccessMode = async (mode: WorkspaceAccessMode) => {
+    if (!firebaseUser) return;
+    await updateWorkspaceAccessMode(activeWorkspaceId, mode);
+    showToast({
+      message:
+        mode === 'restricted'
+          ? 'Mode Masuk Workspace: Terbatas 🔒'
+          : 'Mode Masuk Workspace: Terbuka 🌐',
+      details:
+        mode === 'restricted'
+          ? 'Hanya email aktif yang terdaftar di daftar Manager yang dapat membuka workspace ini.'
+          : 'Semua akun Google dapat masuk sebagai Viewer secara default.',
+    });
+  };
+
+  const handleUpdateMemberRole = async (memberUid: string, nextRole: UserRole) => {
+    if (!firebaseUser) return;
+    await updateWorkspaceMemberRole(activeWorkspaceId, memberUid, nextRole);
+    showToast({
+      message: `Role Anggota Diperbarui ke ${ROLE_CONFIGS[nextRole].name}`,
+    });
+  };
+
+  const handleRemoveMember = async (memberUid: string) => {
+    if (!firebaseUser) return;
+    await removeWorkspaceMember(activeWorkspaceId, memberUid);
+    showToast({
+      message: 'Anggota Dikeluarkan dari Workspace',
     });
   };
 
@@ -1700,24 +1942,34 @@ export default function App() {
         </div>
 
         {/* Role Notification Banner for Viewer or Lead */}
-        {currentRole === 'viewer' && (
+        {!accessDeniedInfo && currentRole === 'viewer' && (
           <div className="bg-gradient-to-r from-sky-50/90 via-indigo-50/75 to-violet-50/85 dark:from-sky-950/35 dark:via-indigo-950/30 dark:to-violet-950/30 border border-indigo-200/80 dark:border-indigo-800/50 rounded-xl p-3 sm:p-3.5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2.5 sm:gap-3 text-xs clay-surface">
             <div className="flex items-start sm:items-center gap-2 text-slate-700 dark:text-slate-200 min-w-0">
               <Eye className="w-4 h-4 text-indigo-500 dark:text-indigo-400 shrink-0 mt-0.5 sm:mt-0" />
               <span>
-                <strong>Akses Viewer (Hanya Lihat):</strong> Anda dapat mencari, membuka pintasan, dan menyalin path folder. Tidak dapat menambah atau menghapus data.
+                <strong>Akses Viewer (Hanya Lihat):</strong> Anda dapat mencari, membuka pintasan, dan menyalin path folder.{' '}
+                {firebaseUser
+                  ? 'Peningkatan role dikelola melalui daftar akses email oleh Manager Engineering.'
+                  : 'Masuk dengan akun Google untuk sinkronisasi & aktivasi izin email Anda.'}
               </span>
             </div>
             <button
-              onClick={() => setIsRoleSwitchOpen(true)}
-              className="px-3 py-1.5 text-xs font-semibold bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-500 hover:to-violet-500 text-white rounded-lg shrink-0 transition-all shadow-xs whitespace-nowrap clay-btn-primary"
+              onClick={() => {
+                if (firebaseUser) {
+                  setIsRoleSwitchOpen(true);
+                } else {
+                  void handleSignInGoogle();
+                }
+              }}
+              disabled={isSigningInGoogle}
+              className="px-3 py-1.5 text-xs font-semibold bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-500 hover:to-violet-500 disabled:opacity-60 text-white rounded-lg shrink-0 transition-all shadow-xs whitespace-nowrap clay-btn-primary cursor-pointer"
             >
-              Masuk (Lead/Manager)
+              {firebaseUser ? 'Info Akses' : isSigningInGoogle ? 'Menghubungkan...' : 'Masuk dengan Google'}
             </button>
           </div>
         )}
 
-        {currentRole === 'lead' && (
+        {!accessDeniedInfo && currentRole === 'lead' && (
           <div className="bg-gradient-to-r from-amber-50/90 via-orange-50/70 to-rose-50/60 dark:from-amber-950/35 dark:via-orange-950/25 dark:to-rose-950/20 border border-amber-200/90 dark:border-amber-800/60 rounded-xl p-3 sm:p-3.5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2.5 sm:gap-3 text-xs clay-surface">
             <div className="flex items-start sm:items-center gap-2 text-amber-900 dark:text-amber-200 min-w-0">
               <Shield className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5 sm:mt-0" />
@@ -1729,7 +1981,7 @@ export default function App() {
               onClick={() => setIsRoleSwitchOpen(true)}
               className="px-2.5 py-1.5 text-xs font-medium text-amber-800 dark:text-amber-200 bg-amber-100/90 dark:bg-amber-900/50 hover:bg-amber-200 dark:hover:bg-amber-800/60 rounded-lg shrink-0 transition-colors whitespace-nowrap clay-btn-soft"
             >
-              Ganti Peran
+              Detail Akses
             </button>
           </div>
         )}
@@ -1755,6 +2007,61 @@ export default function App() {
           </div>
         )}
 
+        {accessDeniedInfo ? (
+          <div className="bg-white dark:bg-neutral-900 border border-rose-200 dark:border-rose-900/70 rounded-2xl p-6 sm:p-10 text-center shadow-sm clay-surface max-w-2xl mx-auto space-y-4">
+            <div className="w-14 h-14 rounded-2xl bg-rose-50 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-800/70 text-rose-600 dark:text-rose-400 flex items-center justify-center mx-auto">
+              <Lock className="w-7 h-7" />
+            </div>
+            <div className="space-y-2">
+              <h2 className="text-lg font-bold text-neutral-900 dark:text-neutral-100">
+                {accessDeniedInfo.code === 'WORKSPACE_ACCESS_REVOKED'
+                  ? 'Akses Workspace Dicabut'
+                  : accessDeniedInfo.code === 'WORKSPACE_PRIVATE'
+                  ? 'Workspace Bersifat Pribadi'
+                  : 'Akses Workspace Terbatas'}
+              </h2>
+              <p className="text-xs sm:text-sm text-neutral-600 dark:text-neutral-300 leading-relaxed">
+                {accessDeniedInfo.message}
+              </p>
+              {firebaseUser?.email && (
+                <p className="text-xs font-mono text-neutral-500 dark:text-neutral-400">
+                  Akun aktif: {firebaseUser.email}
+                </p>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center justify-center gap-2.5 pt-2">
+              <button
+                type="button"
+                onClick={() => setSyncRetryNonce((n) => n + 1)}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white shadow-xs transition-colors cursor-pointer clay-btn-primary"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>Periksa Ulang Izin Akses</span>
+              </button>
+              {firebaseUser && activeWorkspaceId !== firebaseUser.uid && (
+                <button
+                  type="button"
+                  onClick={() => handleSwitchWorkspace(firebaseUser.uid)}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-800 hover:bg-neutral-100 dark:hover:bg-neutral-700 text-neutral-800 dark:text-neutral-200 transition-colors cursor-pointer"
+                >
+                  <ShieldCheck className="w-3.5 h-3.5 text-emerald-500" />
+                  <span>Buka Workspace Pribadi Saya</span>
+                </button>
+              )}
+              {firebaseUser && (
+                <button
+                  type="button"
+                  onClick={handleSignOutGoogle}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-lg bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-400 border border-rose-200 dark:border-rose-800/60 hover:bg-rose-100 transition-colors cursor-pointer"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  <span>Ganti Akun Google</span>
+                </button>
+              )}
+            </div>
+          </div>
+        ) : (
+          <>
         {/* 2. Directory / Drive D: Assistant Banner */}
         <DirectoryInfoBanner
           onAddDriveShortcut={() => handleOpenAddWithGroup('group-drive', 'directory')}
@@ -2269,6 +2576,8 @@ export default function App() {
             })}
           </div>
         )}
+          </>
+        )}
       </main>
 
       {/* Footer */}
@@ -2406,7 +2715,18 @@ export default function App() {
         isOpen={isRoleSwitchOpen}
         onClose={() => setIsRoleSwitchOpen(false)}
         currentRole={currentRole}
-        onRoleChanged={handleRoleChanged}
+        firebaseUser={firebaseUser}
+        isSigningInGoogle={isSigningInGoogle}
+        onSignInGoogle={handleSignInGoogle}
+        onSignOutGoogle={handleSignOutGoogle}
+        activeWorkspaceSummary={activeWorkspaceSummary}
+        accessListEntries={accessListEntries}
+        workspaceMembers={workspaceMembers}
+        onUpsertAccessEntry={handleUpsertAccessEntry}
+        onRemoveAccessEntry={handleRemoveAccessEntry}
+        onUpdateAccessMode={handleUpdateAccessMode}
+        onUpdateMemberRole={handleUpdateMemberRole}
+        onRemoveMember={handleRemoveMember}
       />
 
       <SettingsModal
@@ -2453,7 +2773,7 @@ export default function App() {
         isRefreshingCloud={isRefreshingCloud}
         onSignInGoogle={handleSignInGoogle}
         onSignOutGoogle={handleSignOutGoogle}
-        onSyncLocalToCloud={handleSyncLocalToCloud}
+        onSyncLocalToCloud={permissions.canImportBackup ? handleSyncLocalToCloud : undefined}
         onRefreshFromCloud={handleRefreshFromCloud}
         activeWorkspaceId={activeWorkspaceId}
         activeWorkspaceSummary={activeWorkspaceSummary}

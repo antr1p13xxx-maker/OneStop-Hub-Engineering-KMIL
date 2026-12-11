@@ -130,6 +130,11 @@
           "enum": ["shared", "private"],
           "description": "Mode visibilitas ruang kerja (bersama tim atau pribadi)."
         },
+        "accessMode": {
+          "type": "string",
+          "enum": ["open", "restricted"],
+          "description": "Kontrol siapa yang boleh masuk: terbuka untuk semua akun Google atau khusus email yang didaftarkan Manager."
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time",
@@ -142,6 +147,73 @@
         }
       },
       "required": ["id", "ownerId", "name", "visibility", "createdAt", "updatedAt"]
+    },
+    "WorkspaceAccessEntry": {
+      "title": "WorkspaceAccessEntry",
+      "description": "Daftar izin akses dan penetapan role berbasis email oleh Manager Engineering.",
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Alamat email Google yang dikelola (huruf kecil ternormalisasi).",
+          "minLength": 3,
+          "maxLength": 254
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Nama atau label rekan tim.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "appRole": {
+          "type": "string",
+          "enum": ["viewer", "lead", "manager"],
+          "description": "Role akses yang diberikan kepada email ini."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "revoked"],
+          "description": "Status izin masuk (aktif atau dicabut/diblokir)."
+        },
+        "linkedUid": {
+          "type": "string",
+          "description": "UID Firebase Auth pengguna setelah terhubung ke workspace.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "addedByUid": {
+          "type": "string",
+          "description": "UID Manager yang menambahkan atau memperbarui akses.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "addedByEmail": {
+          "type": "string",
+          "format": "email",
+          "description": "Email Manager yang menetapkan izin.",
+          "minLength": 3,
+          "maxLength": 254
+        },
+        "updatedByName": {
+          "type": "string",
+          "description": "Nama Manager yang terakhir mengubah.",
+          "maxLength": 80
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Waktu dibuat."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Waktu diperbarui."
+        }
+      },
+      "required": ["email", "appRole", "status", "addedByUid", "createdAt", "updatedAt"]
     },
     "WorkspaceMember": {
       "title": "WorkspaceMember",
@@ -472,6 +544,10 @@
     "/workspaces/{workspaceId}": {
       "schema": { "$ref": "#/entities/Workspace" },
       "description": "Dokumen induk ruang kerja kolaboratif atau pribadi OneStop Hub Engineering."
+    },
+    "/workspaces/{workspaceId}/accessList/{accessId}": {
+      "schema": { "$ref": "#/entities/WorkspaceAccessEntry" },
+      "description": "Daftar izin masuk dan penetapan role berbasis email oleh Manager Engineering."
     },
     "/workspaces/{workspaceId}/members/{memberId}": {
       "schema": { "$ref": "#/entities/WorkspaceMember" },

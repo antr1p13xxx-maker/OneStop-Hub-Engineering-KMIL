@@ -35,8 +35,24 @@ service cloud.firestore {
       return isVerifiedUser() && request.auth.uid == userId;
     }
 
+    function callerEmailLower() {
+      return ('email' in request.auth.token && request.auth.token.email is string)
+        ? request.auth.token.email.lower()
+        : '';
+    }
+
+    function callerAccessDocId() {
+      return callerEmailLower()
+        .replace('@', '_at_')
+        .replace('\\.', '_dot_')
+        .replace('[^a-zA-Z0-9_\\-]', '_');
+    }
+
     function isVerifiedAdminEmail() {
-      return isVerifiedUser() && request.auth.token.email == 'An.Tr1p13xxx@gmail.com';
+      return isVerifiedUser() && (
+        request.auth.token.email == 'An.Tr1p13xxx@gmail.com' ||
+        callerEmailLower() == 'an.tr1p13xxx@gmail.com'
+      );
     }
 
     function isAdmin() {
@@ -44,6 +60,33 @@ service cloud.firestore {
         isVerifiedUser() &&
         exists(/databases/$(database)/documents/admins/$(request.auth.uid))
       );
+    }
+
+    function hasCallerAccessDoc(workspaceId) {
+      return callerEmailLower().size() >= 3 &&
+        isValidId(callerAccessDocId()) &&
+        exists(/databases/$(database)/documents/workspaces/$(workspaceId)/accessList/$(callerAccessDocId()));
+    }
+
+    function getCallerAccessData(workspaceId) {
+      return get(/databases/$(database)/documents/workspaces/$(workspaceId)/accessList/$(callerAccessDocId())).data;
+    }
+
+    function isCallerRevoked(workspaceId) {
+      return !isAdmin() &&
+        hasCallerAccessDoc(workspaceId) &&
+        getCallerAccessData(workspaceId).status == 'revoked';
+    }
+
+    function isCallerActiveInAccessList(workspaceId) {
+      return hasCallerAccessDoc(workspaceId) &&
+        getCallerAccessData(workspaceId).status == 'active';
+    }
+
+    function isRestrictedWorkspace(workspaceId) {
+      return exists(/databases/$(database)/documents/workspaces/$(workspaceId)) &&
+        ('accessMode' in get(/databases/$(database)/documents/workspaces/$(workspaceId)).data) &&
+        get(/databases/$(database)/documents/workspaces/$(workspaceId)).data.accessMode == 'restricted';
     }
 
     function isWorkspaceOwner(workspaceId) {
@@ -67,14 +110,65 @@ service cloud.firestore {
     }
 
     function isWorkspaceMember(workspaceId) {
-      return exists(/databases/$(database)/documents/workspaces/$(workspaceId)/members/$(request.auth.uid)) ||
-        isWorkspaceOwner(workspaceId);
+      return !isCallerRevoked(workspaceId) && (
+        isWorkspaceOwner(workspaceId) ||
+        (
+          exists(/databases/$(database)/documents/workspaces/$(workspaceId)/members/$(request.auth.uid)) &&
+          (!isRestrictedWorkspace(workspaceId) || isCallerActiveInAccessList(workspaceId))
+        )
+      );
     }
 
     function isWorkspaceMemberOrBatch(workspaceId) {
-      return exists(/databases/$(database)/documents/workspaces/$(workspaceId)/members/$(request.auth.uid)) ||
-        existsAfter(/databases/$(database)/documents/workspaces/$(workspaceId)/members/$(request.auth.uid)) ||
-        isWorkspaceOwnerOrBatch(workspaceId);
+      return !isCallerRevoked(workspaceId) && (
+        isWorkspaceOwnerOrBatch(workspaceId) ||
+        (
+          (
+            exists(/databases/$(database)/documents/workspaces/$(workspaceId)/members/$(request.auth.uid)) ||
+            existsAfter(/databases/$(database)/documents/workspaces/$(workspaceId)/members/$(request.auth.uid))
+          ) &&
+          (!isRestrictedWorkspace(workspaceId) || isCallerActiveInAccessList(workspaceId))
+        )
+      );
+    }
+
+    function isWorkspaceManager(workspaceId) {
+      return isAdmin() ||
+        isWorkspaceOwner(workspaceId) ||
+        (
+          !isCallerRevoked(workspaceId) &&
+          (
+            (isCallerActiveInAccessList(workspaceId) && getCallerAccessData(workspaceId).appRole == 'manager') ||
+            (
+              !hasCallerAccessDoc(workspaceId) &&
+              !isRestrictedWorkspace(workspaceId) &&
+              exists(/databases/$(database)/documents/workspaces/$(workspaceId)/members/$(request.auth.uid)) &&
+              get(/databases/$(database)/documents/workspaces/$(workspaceId)/members/$(request.auth.uid)).data.appRole == 'manager'
+            )
+          )
+        );
+    }
+
+    function isWorkspaceEditorOrManager(workspaceId) {
+      return isAdmin() ||
+        isWorkspaceOwnerOrBatch(workspaceId) ||
+        (
+          isWorkspaceMemberOrBatch(workspaceId) && (
+            (isCallerActiveInAccessList(workspaceId) && getCallerAccessData(workspaceId).appRole in ['lead', 'manager']) ||
+            (
+              !hasCallerAccessDoc(workspaceId) &&
+              exists(/databases/$(database)/documents/workspaces/$(workspaceId)/members/$(request.auth.uid)) &&
+              get(/databases/$(database)/documents/workspaces/$(workspaceId)/members/$(request.auth.uid)).data.appRole in ['lead', 'manager']
+            )
+          )
+        );
+    }
+
+    function isAllowedNonAdminAppRole(workspaceId, appRole) {
+      return !isCallerRevoked(workspaceId) && (
+        (isCallerActiveInAccessList(workspaceId) && appRole == getCallerAccessData(workspaceId).appRole) ||
+        (!hasCallerAccessDoc(workspaceId) && !isRestrictedWorkspace(workspaceId) && appRole == 'viewer')
+      );
     }
 
     function groupExistsInWorkspace(workspaceId, groupId) {
@@ -117,12 +211,30 @@ service cloud.firestore {
 
     function isValidWorkspace(data, workspaceId) {
       return data.keys().hasAll(['id', 'ownerId', 'name', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['id', 'ownerId', 'name', 'visibility', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'ownerId', 'name', 'visibility', 'accessMode', 'createdAt', 'updatedAt']) &&
         isValidId(data.id) &&
         data.id == workspaceId &&
         isValidId(data.ownerId) &&
         data.name is string && data.name.size() >= 1 && data.name.size() <= 100 &&
         (!('visibility' in data) || data.visibility in ['shared', 'private']) &&
+        (!('accessMode' in data) || data.accessMode in ['open', 'restricted']) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidWorkspaceAccessEntry(data, accessId) {
+      return data.keys().hasAll(['email', 'appRole', 'status', 'addedByUid', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['email', 'displayName', 'appRole', 'status', 'linkedUid', 'addedByUid', 'addedByEmail', 'updatedByName', 'createdAt', 'updatedAt']) &&
+        isValidId(accessId) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 254 &&
+        data.email == data.email.lower() &&
+        (!('displayName' in data) || (data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80)) &&
+        data.appRole in ['viewer', 'lead', 'manager'] &&
+        data.status in ['active', 'revoked'] &&
+        (!('linkedUid' in data) || isValidId(data.linkedUid)) &&
+        isValidId(data.addedByUid) &&
+        (!('addedByEmail' in data) || (data.addedByEmail is string && data.addedByEmail.size() >= 3 && data.addedByEmail.size() <= 254)) &&
+        (!('updatedByName' in data) || (data.updatedByName is string && data.updatedByName.size() >= 1 && data.updatedByName.size() <= 80)) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -272,8 +384,8 @@ service cloud.firestore {
         isAdmin() ||
         resource == null ||
         existing().ownerId == request.auth.uid ||
-        existing().visibility == 'shared' ||
-        isWorkspaceMember(workspaceId)
+        isWorkspaceMember(workspaceId) ||
+        (existing().visibility == 'shared' && !isCallerRevoked(workspaceId))
       );
       allow list: if isVerifiedUser() && (
         existing().ownerId == request.auth.uid ||
@@ -290,15 +402,63 @@ service cloud.firestore {
       allow update: if isVerifiedUser() &&
         isValidId(workspaceId) &&
         isValidWorkspace(incoming(), workspaceId) &&
-        (isAdmin() || (
-          existing().ownerId == request.auth.uid &&
-          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'visibility', 'updatedAt'])
-        )) &&
+        (
+          isAdmin() ||
+          (
+            (existing().ownerId == request.auth.uid || isWorkspaceManager(workspaceId)) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'visibility', 'accessMode', 'updatedAt'])
+          )
+        ) &&
         incoming().id == existing().id &&
         incoming().ownerId == existing().ownerId &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time;
       allow delete: if isVerifiedUser() && isValidId(workspaceId) && (existing().ownerId == request.auth.uid || isAdmin());
+
+      // -------------------------------------------------------
+      // Subcollection: /workspaces/{workspaceId}/accessList/{accessId} (Email RBAC & Admission)
+      // -------------------------------------------------------
+      match /accessList/{accessId} {
+        allow get: if isVerifiedUser() && isValidId(workspaceId) && isValidId(accessId) && (
+          isWorkspaceManager(workspaceId) ||
+          accessId == callerAccessDocId()
+        );
+        allow list: if isVerifiedUser() && (
+          isWorkspaceManager(workspaceId) ||
+          existing().email == callerEmailLower()
+        );
+        allow create: if isVerifiedUser() &&
+          isValidId(workspaceId) &&
+          isValidId(accessId) &&
+          isValidWorkspaceAccessEntry(incoming(), accessId) &&
+          incoming().addedByUid == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          isWorkspaceManager(workspaceId) &&
+          (isAdmin() || accessId != 'an_dot_tr1p13xxx_at_gmail_dot_com');
+        allow update: if isVerifiedUser() &&
+          isValidId(workspaceId) &&
+          isValidId(accessId) &&
+          isValidWorkspaceAccessEntry(incoming(), accessId) &&
+          incoming().email == existing().email &&
+          incoming().addedByUid == existing().addedByUid &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          (
+            (isWorkspaceManager(workspaceId) && (isAdmin() || accessId != 'an_dot_tr1p13xxx_at_gmail_dot_com')) ||
+            (
+              accessId == callerAccessDocId() &&
+              existing().status == 'active' &&
+              incoming().linkedUid == request.auth.uid &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['linkedUid', 'updatedAt'])
+            )
+          );
+        allow delete: if isVerifiedUser() &&
+          isValidId(workspaceId) &&
+          isValidId(accessId) &&
+          isWorkspaceManager(workspaceId) &&
+          (isAdmin() || accessId != 'an_dot_tr1p13xxx_at_gmail_dot_com');
+      }
 
       // -------------------------------------------------------
       // Subcollection: /workspaces/{workspaceId}/members/{memberId}
@@ -319,8 +479,9 @@ service cloud.firestore {
           incoming().joinedAt == request.time &&
           incoming().updatedAt == request.time &&
           (
-            (isWorkspaceOwnerOrBatch(workspaceId) && incoming().role in ['owner', 'editor', 'member']) ||
-            (isSharedWorkspace(workspaceId) && incoming().role == 'member')
+            (isAdmin() && incoming().role in ['owner', 'editor', 'member']) ||
+            (isWorkspaceOwnerOrBatch(workspaceId) && incoming().role == 'owner' && incoming().appRole == 'manager') ||
+            (isSharedWorkspace(workspaceId) && incoming().role == 'member' && isAllowedNonAdminAppRole(workspaceId, incoming().appRole))
           );
         allow update: if isVerifiedUser() &&
           isValidId(workspaceId) &&
@@ -331,13 +492,24 @@ service cloud.firestore {
           incoming().updatedAt == request.time &&
           (
             isAdmin() ||
-            (isWorkspaceOwner(workspaceId) && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'appRole', 'displayName', 'photoURL', 'updatedAt'])) ||
-            (memberId == request.auth.uid && isWorkspaceMember(workspaceId) && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'appRole', 'updatedAt']))
+            isWorkspaceOwner(workspaceId) ||
+            (isWorkspaceManager(workspaceId) && existing().role != 'owner') ||
+            (
+              memberId == request.auth.uid &&
+              isWorkspaceMember(workspaceId) &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'appRole', 'updatedAt']) &&
+              isAllowedNonAdminAppRole(workspaceId, incoming().appRole)
+            )
           );
         allow delete: if isVerifiedUser() &&
           isValidId(workspaceId) &&
           isValidId(memberId) &&
-          (isAdmin() || isWorkspaceOwner(workspaceId) || (memberId == request.auth.uid && existing().role != 'owner'));
+          (
+            isAdmin() ||
+            isWorkspaceOwner(workspaceId) ||
+            (isWorkspaceManager(workspaceId) && existing().role != 'owner') ||
+            (memberId == request.auth.uid && existing().role != 'owner')
+          );
       }
 
       // -------------------------------------------------------
@@ -371,7 +543,7 @@ service cloud.firestore {
         allow delete: if isVerifiedUser() &&
           isValidId(workspaceId) &&
           isValidId(memberId) &&
-          (isAdmin() || existing().uid == request.auth.uid || isWorkspaceOwner(workspaceId));
+          (isWorkspaceManager(workspaceId) || existing().uid == request.auth.uid);
       }
 
       // -------------------------------------------------------
@@ -381,12 +553,11 @@ service cloud.firestore {
         allow get: if isVerifiedUser() && isValidId(workspaceId) && isValidId(groupId) && (
           isAdmin() ||
           isWorkspaceMember(workspaceId) ||
-          (resource != null && existing().ownerId == request.auth.uid) ||
-          (resource == null && (workspaceId == request.auth.uid || workspaceId == 'onestop-hub-shared'))
+          (resource != null && existing().ownerId == request.auth.uid && !isCallerRevoked(workspaceId))
         );
         allow list: if isVerifiedUser() && (
           isWorkspaceMember(workspaceId) ||
-          existing().ownerId == request.auth.uid ||
+          (existing().ownerId == request.auth.uid && !isCallerRevoked(workspaceId)) ||
           isVerifiedAdminEmail()
         );
         allow create: if isVerifiedUser() &&
@@ -396,13 +567,13 @@ service cloud.firestore {
           incoming().ownerId == request.auth.uid &&
           incoming().createdAt == request.time &&
           incoming().updatedAt == request.time &&
-          isWorkspaceMemberOrBatch(workspaceId);
+          isWorkspaceEditorOrManager(workspaceId);
         allow update: if isVerifiedUser() &&
           isValidId(workspaceId) &&
           isValidId(groupId) &&
           isValidShortcutGroup(incoming(), groupId) &&
           (isAdmin() || (
-            isWorkspaceMember(workspaceId) &&
+            isWorkspaceEditorOrManager(workspaceId) &&
             incoming().diff(existing()).affectedKeys().hasOnly(['name', 'description', 'color', 'icon', 'order', 'updatedByName', 'updatedAt'])
           )) &&
           incoming().id == existing().id &&
@@ -412,7 +583,7 @@ service cloud.firestore {
         allow delete: if isVerifiedUser() &&
           isValidId(workspaceId) &&
           isValidId(groupId) &&
-          (isAdmin() || isWorkspaceMember(workspaceId));
+          isWorkspaceManager(workspaceId);
       }
 
       // -------------------------------------------------------
@@ -422,12 +593,11 @@ service cloud.firestore {
         allow get: if isVerifiedUser() && isValidId(workspaceId) && isValidId(shortcutId) && (
           isAdmin() ||
           isWorkspaceMember(workspaceId) ||
-          (resource != null && existing().ownerId == request.auth.uid) ||
-          (resource == null && (workspaceId == request.auth.uid || workspaceId == 'onestop-hub-shared'))
+          (resource != null && existing().ownerId == request.auth.uid && !isCallerRevoked(workspaceId))
         );
         allow list: if isVerifiedUser() && (
           isWorkspaceMember(workspaceId) ||
-          existing().ownerId == request.auth.uid ||
+          (existing().ownerId == request.auth.uid && !isCallerRevoked(workspaceId)) ||
           isVerifiedAdminEmail()
         );
         allow create: if isVerifiedUser() &&
@@ -437,7 +607,7 @@ service cloud.firestore {
           incoming().ownerId == request.auth.uid &&
           incoming().createdAt == request.time &&
           incoming().updatedAt == request.time &&
-          isWorkspaceMemberOrBatch(workspaceId) &&
+          isWorkspaceEditorOrManager(workspaceId) &&
           groupExistsInWorkspace(workspaceId, incoming().groupId);
         allow update: if isVerifiedUser() &&
           isValidId(workspaceId) &&
@@ -445,12 +615,13 @@ service cloud.firestore {
           isValidShortcutItem(incoming(), shortcutId) &&
           (isAdmin() || (
             isWorkspaceMember(workspaceId) && (
-              // Action 1: Launch / Atomic click telemetry update
+              // Action 1: Launch / Atomic click telemetry update (allowed for all active members including Viewers)
               (incoming().diff(existing()).affectedKeys().hasOnly(['clickCount', 'lastOpened', 'updatedAt']) && incoming().clickCount >= existing().clickCount) ||
-              // Action 2: Pin / Unpin toggle
-              incoming().diff(existing()).affectedKeys().hasOnly(['isPinned', 'updatedByName', 'updatedAt']) ||
-              // Action 3: Full Shortcut Edit / Group Reassign
-              incoming().diff(existing()).affectedKeys().hasOnly(['title', 'url', 'type', 'groupId', 'description', 'iconType', 'iconValue', 'color', 'isPinned', 'tags', 'updatedByName', 'updatedAt'])
+              // Action 2 & 3: Pin/Unpin or Full Shortcut Edit (Lead or Manager only)
+              (isWorkspaceEditorOrManager(workspaceId) && (
+                incoming().diff(existing()).affectedKeys().hasOnly(['isPinned', 'updatedByName', 'updatedAt']) ||
+                incoming().diff(existing()).affectedKeys().hasOnly(['title', 'url', 'type', 'groupId', 'description', 'iconType', 'iconValue', 'color', 'isPinned', 'tags', 'updatedByName', 'updatedAt'])
+              ))
             )
           )) &&
           incoming().id == existing().id &&
@@ -461,7 +632,7 @@ service cloud.firestore {
         allow delete: if isVerifiedUser() &&
           isValidId(workspaceId) &&
           isValidId(shortcutId) &&
-          (isAdmin() || isWorkspaceMember(workspaceId));
+          isWorkspaceManager(workspaceId);
       }
 
       // -------------------------------------------------------
@@ -471,8 +642,7 @@ service cloud.firestore {
         allow get: if isVerifiedUser() && isValidId(workspaceId) && (
           isAdmin() ||
           isWorkspaceMember(workspaceId) ||
-          (resource != null && existing().ownerId == request.auth.uid) ||
-          (resource == null && (workspaceId == request.auth.uid || workspaceId == 'onestop-hub-shared'))
+          (resource != null && existing().ownerId == request.auth.uid && !isCallerRevoked(workspaceId))
         );
         allow list: if false;
         allow create: if isVerifiedUser() &&
@@ -485,10 +655,8 @@ service cloud.firestore {
           isValidId(workspaceId) &&
           isValidWorkspaceSettings(incoming()) &&
           (isAdmin() || (
-            isWorkspaceMember(workspaceId) && (
-              // Action 1: Display preferences
+            isWorkspaceEditorOrManager(workspaceId) && (
               incoming().diff(existing()).affectedKeys().hasOnly(['cardDensity', 'viewMode', 'theme', 'uiStyle', 'sortBy', 'jarvisIntroEnabled', 'jarvisAudioEnabled', 'updatedAt']) ||
-              // Action 2: Shared Custom Brand Logo update
               incoming().diff(existing()).affectedKeys().hasOnly(['customLogoSrc', 'customLogoFit', 'updatedByName', 'updatedAt'])
             )
           )) &&
@@ -496,7 +664,7 @@ service cloud.firestore {
           incoming().updatedAt == request.time;
         allow delete: if isVerifiedUser() &&
           isValidId(workspaceId) &&
-          (isAdmin() || isWorkspaceOwner(workspaceId));
+          isWorkspaceManager(workspaceId);
       }
     }
   }

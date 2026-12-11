@@ -131,7 +131,7 @@ export const Header: React.FC<HeaderProps> = ({
                     title={
                       canEditLogo
                         ? 'Ganti Foto Logo OneStop Hub'
-                        : 'Ganti Foto Logo OneStop Hub (Beralih ke Lead/Manager)'
+                        : 'Ganti Foto Logo OneStop Hub (Khusus Role Lead / Manager)'
                     }
                     aria-label="Ganti Foto Logo OneStop Hub"
                     className="absolute -bottom-1 -right-1 w-4 h-4 sm:w-5 sm:h-5 rounded-full bg-white dark:bg-neutral-800 border border-neutral-300 dark:border-neutral-600 text-neutral-600 dark:text-neutral-300 hover:text-indigo-600 dark:hover:text-indigo-400 hover:border-indigo-500 flex items-center justify-center shadow-xs opacity-90 group-hover/logo:opacity-100 hover:scale-110 transition-all cursor-pointer"
@@ -205,7 +205,11 @@ export const Header: React.FC<HeaderProps> = ({
             <button
               type="button"
               onClick={onOpenRoleSwitch}
-              title={`Peran saat ini: ${roleConfig.name}. Klik untuk beralih peran.`}
+              title={
+                currentRole === 'manager'
+                  ? 'Peran: Manager Engineering. Klik untuk kelola akses email & role tim.'
+                  : `Peran saat ini: ${roleConfig.name}. Klik untuk info akses akun.`
+              }
               className={`inline-flex items-center gap-1 sm:gap-1.5 px-2 sm:px-2.5 py-1.5 rounded-lg border text-xs font-semibold transition-all hover:shadow-2xs whitespace-nowrap shrink-0 clay-btn-soft ${roleConfig.badgeColor}`}
             >
               {currentRole === 'viewer' ? (
@@ -376,7 +380,7 @@ export const Header: React.FC<HeaderProps> = ({
               <button
                 type="button"
                 onClick={onOpenRoleSwitch}
-                title="Viewer hanya bisa melihat. Klik untuk beralih ke Lead/Manager."
+                title="Mode Viewer (Hanya Lihat). Klik untuk info akses & login Google."
                 className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 sm:py-2 text-xs font-medium text-neutral-500 dark:text-neutral-400 bg-neutral-100 dark:bg-neutral-800/80 hover:bg-neutral-200 dark:hover:bg-neutral-700 rounded-lg border border-neutral-200 dark:border-neutral-700 transition-colors whitespace-nowrap shrink-0 clay-btn-soft"
               >
                 <Lock className="w-3.5 h-3.5 text-neutral-400 shrink-0" />

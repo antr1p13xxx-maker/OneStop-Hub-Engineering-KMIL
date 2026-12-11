@@ -422,7 +422,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-indigo-50 dark:bg-indigo-950/50 hover:bg-indigo-100 dark:hover:bg-indigo-900/60 text-xs font-semibold text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 transition-colors cursor-pointer shrink-0"
                   >
                     <Lock className="w-3.5 h-3.5" />
-                    <span>Beralih ke Lead/Manager untuk Ganti Foto</span>
+                    <span>Khusus Lead / Manager (Info Akses)</span>
                   </button>
                 )}
               </div>
@@ -849,7 +849,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 }}
                 className="px-2.5 py-1 text-xs font-semibold rounded-lg bg-indigo-600 text-white hover:bg-indigo-700 transition-colors shadow-2xs whitespace-nowrap shrink-0"
               >
-                Ubah Peran
+                {currentRole === 'manager' ? 'Kelola Akses' : 'Info Akses'}
               </button>
             </div>
           </div>

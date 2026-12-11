@@ -287,7 +287,7 @@ export const ManageGroupsModal: React.FC<ManageGroupsModalProps> = ({
           {!canManageGroups && (
             <div className="p-3 rounded-lg bg-neutral-100 dark:bg-neutral-800 text-neutral-700 dark:text-neutral-300 text-xs border border-neutral-200 dark:border-neutral-700 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
               <span>
-                Mode <strong>Viewer</strong>: Anda hanya dapat melihat daftar grup. Beralih ke Lead atau Manager untuk mengedit/menghapus.
+                Mode <strong>Viewer</strong>: Anda hanya dapat melihat daftar grup. Hanya email dengan role Lead atau Manager yang dapat mengedit/menghapus grup.
               </span>
               {onOpenRoleSwitch && (
                 <button
@@ -299,7 +299,7 @@ export const ManageGroupsModal: React.FC<ManageGroupsModalProps> = ({
                   className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-indigo-600 hover:bg-indigo-700 text-white font-semibold shrink-0 transition-colors cursor-pointer"
                 >
                   <ShieldCheck className="w-3.5 h-3.5" />
-                  <span>Ubah Peran</span>
+                  <span>Info Akses</span>
                 </button>
               )}
             </div>
@@ -308,7 +308,7 @@ export const ManageGroupsModal: React.FC<ManageGroupsModalProps> = ({
           {!canDeleteGroup && canManageGroups && (
             <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-950/30 text-amber-800 dark:text-amber-300 text-xs border border-amber-200 dark:border-amber-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
               <span>
-                Peran <strong>Lead Engineering</strong>: Bisa tambah & edit grup. Untuk <strong>hapus grup</strong>, gunakan peran Manager.
+                Peran <strong>Lead Engineering</strong>: Bisa tambah & edit grup. Penghapusan grup hanya tersedia untuk role Manager.
               </span>
               {onOpenRoleSwitch && (
                 <button
@@ -320,7 +320,7 @@ export const ManageGroupsModal: React.FC<ManageGroupsModalProps> = ({
                   className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-amber-600 hover:bg-amber-700 text-white font-semibold shrink-0 transition-colors cursor-pointer"
                 >
                   <ShieldCheck className="w-3.5 h-3.5" />
-                  <span>Aktifkan Manager</span>
+                  <span>Info Akses</span>
                 </button>
               )}
             </div>

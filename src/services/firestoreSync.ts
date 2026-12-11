@@ -29,9 +29,14 @@ import {
   UiStyle,
   UserRole,
   ViewMode,
+  WorkspaceAccessEntry,
+  WorkspaceAccessMode,
+  WorkspaceAccessStatus,
+  WorkspaceMemberEntry,
   WorkspacePresenceMember,
   WorkspaceSummary,
 } from '../types';
+import { isPrimaryManagerEmail, normalizeEmail } from './auth';
 import { SHARED_WORKSPACE_ID } from './storage';
 
 export enum OperationType {
@@ -135,11 +140,34 @@ export function isNotFoundError(error: unknown): boolean {
   );
 }
 
+export type WorkspaceAccessDeniedReason =
+  | 'WORKSPACE_PRIVATE'
+  | 'WORKSPACE_ACCESS_REVOKED'
+  | 'WORKSPACE_ACCESS_RESTRICTED';
+
+export class WorkspaceAccessDeniedError extends Error {
+  reason: WorkspaceAccessDeniedReason;
+
+  constructor(reason: WorkspaceAccessDeniedReason, message: string) {
+    super(message);
+    this.name = 'WorkspaceAccessDeniedError';
+    this.reason = reason;
+  }
+}
+
 export function formatFirestoreErrorForUser(error: unknown): {
   message: string;
   isQuota: boolean;
   code?: string;
 } {
+  if (error instanceof WorkspaceAccessDeniedError) {
+    return {
+      message: error.message,
+      isQuota: false,
+      code: error.reason,
+    };
+  }
+
   if (isQuotaExceededError(error)) {
     return {
       message:
@@ -273,6 +301,20 @@ export function sanitizeId(raw: string, prefix = 'id'): string {
   return `${prefix}-${Date.now()}`.slice(0, 128);
 }
 
+export function emailToAccessDocId(email: string): string {
+  return normalizeEmail(email)
+    .replace(/@/g, '_at_')
+    .replace(/\./g, '_dot_')
+    .replace(/[^a-zA-Z0-9_\-]/g, '_');
+}
+
+function parseAppRole(value: unknown, fallback: UserRole = 'viewer'): UserRole {
+  if (value === 'manager' || value === 'lead' || value === 'viewer') {
+    return value;
+  }
+  return fallback;
+}
+
 function clampString(value: string, maxLength: number, fallback = ''): string {
   const trimmed = value.trim();
   if (!trimmed) return fallback;
@@ -387,9 +429,8 @@ export async function syncUserProfile(user: User): Promise<void> {
 
 export async function ensureWorkspaceAndMembership(
   user: User,
-  workspaceId: string,
-  appRole: UserRole
-): Promise<{ workspace: WorkspaceSummary; isNewWorkspace: boolean }> {
+  workspaceId: string
+): Promise<{ workspace: WorkspaceSummary; isNewWorkspace: boolean; resolvedAppRole: UserRole }> {
   const uid = sanitizeId(user.uid, 'user');
   const wsId = sanitizeId(workspaceId || SHARED_WORKSPACE_ID, SHARED_WORKSPACE_ID);
   const workspacePath = `workspaces/${wsId}`;
@@ -398,11 +439,17 @@ export async function ensureWorkspaceAndMembership(
   const displayName = getActorDisplayName(user);
   const photoURL = user.photoURL ? clampString(user.photoURL, 500) : '';
   const isPersonal = wsId === uid;
+  const isPrimaryAdmin = isPrimaryManagerEmail(user.email);
+  const accessDocId = user.email ? emailToAccessDocId(user.email) : '';
+  const hasValidAccessDocId =
+    accessDocId.length >= 1 && accessDocId.length <= 128 && VALID_ID_REGEX.test(accessDocId);
 
   try {
     const workspaceRef = doc(db, 'workspaces', wsId);
     const memberRef = doc(db, 'workspaces', wsId, 'members', uid);
-    const workspaceSnap = await getDoc(workspaceRef);
+    const workspaceSnap = navigator.onLine
+      ? await getDocFromServer(workspaceRef).catch(() => getDoc(workspaceRef))
+      : await getDoc(workspaceRef);
 
     if (!workspaceSnap.exists()) {
       const wsName = isPersonal
@@ -411,6 +458,7 @@ export async function ensureWorkspaceAndMembership(
         ? 'OneStop Hub Tim Bersama'
         : `Room Tim: ${wsId}`;
       const visibility: 'shared' | 'private' = isPersonal ? 'private' : 'shared';
+      const accessMode: WorkspaceAccessMode = 'open';
 
       const batch = writeBatch(db);
       batch.set(workspaceRef, {
@@ -418,6 +466,7 @@ export async function ensureWorkspaceAndMembership(
         ownerId: uid,
         name: clampString(wsName, 100, 'OneStop Hub Engineering'),
         visibility,
+        accessMode,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
@@ -426,7 +475,7 @@ export async function ensureWorkspaceAndMembership(
         uid,
         displayName,
         role: 'owner',
-        appRole,
+        appRole: 'manager',
         joinedAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       };
@@ -437,20 +486,77 @@ export async function ensureWorkspaceAndMembership(
       await batch.commit();
 
       return {
-        workspace: { id: wsId, name: wsName, visibility, ownerId: uid },
+        workspace: { id: wsId, name: wsName, visibility, accessMode, ownerId: uid },
         isNewWorkspace: true,
+        resolvedAppRole: 'manager',
       };
     }
 
     const wsData = workspaceSnap.data() as Record<string, unknown>;
     const visibility: 'shared' | 'private' = wsData.visibility === 'private' ? 'private' : 'shared';
+    const accessMode: WorkspaceAccessMode =
+      wsData.accessMode === 'restricted' ? 'restricted' : 'open';
     const ownerId = String(wsData.ownerId || uid);
     const wsName = String(wsData.name || 'OneStop Hub Engineering');
+    const isOwner = ownerId === uid;
 
-    if (visibility === 'private' && ownerId !== uid) {
-      throw new Error(
+    if (visibility === 'private' && !isOwner && !isPrimaryAdmin) {
+      throw new WorkspaceAccessDeniedError(
+        'WORKSPACE_PRIVATE',
         'Workspace ini bersifat pribadi milik pengguna lain. Beralihlah ke Workspace Tim Bersama atau buat Room Tim baru.'
       );
+    }
+
+    // Resolve server-enforced accessList entry for caller's verified email
+    let accessSnapData: Record<string, unknown> | null = null;
+    const accessRef = hasValidAccessDocId
+      ? doc(db, 'workspaces', wsId, 'accessList', accessDocId)
+      : null;
+
+    if (accessRef) {
+      try {
+        const accessSnap = navigator.onLine
+          ? await getDocFromServer(accessRef).catch(() => getDoc(accessRef))
+          : await getDoc(accessRef);
+        if (accessSnap.exists()) {
+          accessSnapData = accessSnap.data() as Record<string, unknown>;
+        }
+      } catch {
+        accessSnapData = null;
+      }
+    }
+
+    let resolvedAppRole: UserRole = 'viewer';
+
+    if (isPrimaryAdmin || isOwner) {
+      resolvedAppRole = 'manager';
+    } else if (accessSnapData) {
+      if (accessSnapData.status === 'revoked') {
+        throw new WorkspaceAccessDeniedError(
+          'WORKSPACE_ACCESS_REVOKED',
+          `Akses akun Google (${user.email || 'Anda'}) di workspace "${wsName}" telah diblokir/dicabut oleh Manager Engineering.`
+        );
+      }
+      resolvedAppRole = parseAppRole(accessSnapData.appRole, 'viewer');
+    } else if (accessMode === 'restricted') {
+      throw new WorkspaceAccessDeniedError(
+        'WORKSPACE_ACCESS_RESTRICTED',
+        `Workspace "${wsName}" menggunakan Mode Terbatas. Hanya email yang didaftarkan oleh Manager Engineering (${user.email || 'akun ini'} belum terdaftar) yang diizinkan masuk.`
+      );
+    } else {
+      resolvedAppRole = 'viewer';
+    }
+
+    // Link caller UID back onto their active accessList record so Manager can sync/remove cleanly
+    if (accessRef && accessSnapData && accessSnapData.status === 'active' && accessSnapData.linkedUid !== uid) {
+      try {
+        await updateDoc(accessRef, {
+          linkedUid: uid,
+          updatedAt: serverTimestamp(),
+        });
+      } catch {
+        // Non-blocking
+      }
     }
 
     const memberSnap = await getDoc(memberRef);
@@ -458,8 +564,8 @@ export async function ensureWorkspaceAndMembership(
       const memberPayload: Record<string, unknown> = {
         uid,
         displayName,
-        role: ownerId === uid ? 'owner' : 'member',
-        appRole,
+        role: isOwner ? 'owner' : 'member',
+        appRole: resolvedAppRole,
         joinedAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       };
@@ -470,7 +576,7 @@ export async function ensureWorkspaceAndMembership(
     } else {
       const updateMemberPayload: Record<string, unknown> = {
         displayName,
-        appRole,
+        appRole: resolvedAppRole,
         updatedAt: serverTimestamp(),
       };
       if (photoURL) {
@@ -482,11 +588,12 @@ export async function ensureWorkspaceAndMembership(
     }
 
     return {
-      workspace: { id: wsId, name: wsName, visibility, ownerId },
+      workspace: { id: wsId, name: wsName, visibility, accessMode, ownerId },
       isNewWorkspace: false,
+      resolvedAppRole,
     };
   } catch (error) {
-    if (error instanceof Error && error.message.includes('Workspace ini bersifat pribadi')) {
+    if (error instanceof WorkspaceAccessDeniedError) {
       throw error;
     }
     handleFirestoreError(error, OperationType.WRITE, memberPath || workspacePath);
@@ -663,7 +770,8 @@ export async function bootstrapInitialWorkspaceData(
   localGroups: ShortcutGroup[],
   localShortcuts: ShortcutItem[],
   localPrefs: WorkspacePreferencesPayload,
-  actorName?: string
+  actorName?: string,
+  canSeedWorkspace = true
 ): Promise<'migrated_legacy' | 'seeded_local' | 'joined_existing'> {
   const uid = sanitizeId(userId, 'user');
   const wsId = sanitizeId(workspaceId || SHARED_WORKSPACE_ID, SHARED_WORKSPACE_ID);
@@ -683,7 +791,7 @@ export async function bootstrapInitialWorkspaceData(
 
   let status: 'migrated_legacy' | 'seeded_local' | 'joined_existing' = 'joined_existing';
 
-  if (existingGroupsSnap.empty) {
+  if (existingGroupsSnap.empty && canSeedWorkspace) {
     let seedGroups = localGroups;
     let seedShortcuts = localShortcuts;
     let seedLogo = localPrefs.customLogo;
@@ -877,6 +985,46 @@ function parsePresenceDoc(id: string, data: Record<string, unknown>): WorkspaceP
     photoURL: typeof data.photoURL === 'string' && data.photoURL.trim() ? data.photoURL : undefined,
     appRole: role,
     status: data.status === 'away' ? 'away' : 'online',
+    updatedAt: toTimestampMillis(data.updatedAt),
+  };
+}
+
+function parseAccessEntryDoc(id: string, data: Record<string, unknown>): WorkspaceAccessEntry {
+  return {
+    id,
+    email: normalizeEmail(String(data.email || '')),
+    displayName:
+      typeof data.displayName === 'string' && data.displayName.trim()
+        ? clampString(data.displayName, 80)
+        : undefined,
+    appRole: parseAppRole(data.appRole, 'viewer'),
+    status: data.status === 'revoked' ? 'revoked' : 'active',
+    linkedUid:
+      typeof data.linkedUid === 'string' && data.linkedUid.trim() ? data.linkedUid : undefined,
+    addedByUid: String(data.addedByUid || ''),
+    addedByEmail:
+      typeof data.addedByEmail === 'string' && data.addedByEmail.trim()
+        ? data.addedByEmail
+        : undefined,
+    updatedByName:
+      typeof data.updatedByName === 'string' && data.updatedByName.trim()
+        ? data.updatedByName
+        : undefined,
+    createdAt: toTimestampMillis(data.createdAt),
+    updatedAt: toTimestampMillis(data.updatedAt),
+  };
+}
+
+function parseMemberDoc(id: string, data: Record<string, unknown>): WorkspaceMemberEntry {
+  const role: WorkspaceMemberEntry['role'] =
+    data.role === 'owner' || data.role === 'editor' ? data.role : 'member';
+  return {
+    uid: String(data.uid || id),
+    displayName: clampString(String(data.displayName || 'Engineer'), 80, 'Engineer'),
+    photoURL: typeof data.photoURL === 'string' && data.photoURL.trim() ? data.photoURL : undefined,
+    role,
+    appRole: parseAppRole(data.appRole, 'viewer'),
+    joinedAt: toTimestampMillis(data.joinedAt),
     updatedAt: toTimestampMillis(data.updatedAt),
   };
 }
@@ -1147,6 +1295,332 @@ export async function removeWorkspacePresence(
     if (!isNotFoundError(error)) {
       logFirestoreError(error, OperationType.DELETE, path);
     }
+  }
+}
+
+// ============================================================================
+// Email-Based Access & Role Management (Manager Controls + Live Enforcement)
+// ============================================================================
+export function subscribeToWorkspaceMeta(
+  workspaceId: string,
+  onUpdate: (summary: WorkspaceSummary) => void,
+  onError?: (err: unknown) => void
+): Unsubscribe {
+  const wsId = sanitizeId(workspaceId || SHARED_WORKSPACE_ID, SHARED_WORKSPACE_ID);
+  const path = `workspaces/${wsId}`;
+  const ref = doc(db, 'workspaces', wsId);
+
+  return onSnapshot(
+    ref,
+    (snapshot) => {
+      if (!snapshot.exists()) return;
+      const data = snapshot.data() as Record<string, unknown>;
+      onUpdate({
+        id: String(data.id || wsId),
+        name: String(data.name || 'OneStop Hub Engineering'),
+        visibility: data.visibility === 'private' ? 'private' : 'shared',
+        accessMode: data.accessMode === 'restricted' ? 'restricted' : 'open',
+        ownerId: String(data.ownerId || ''),
+      });
+    },
+    (error) => {
+      const info = logFirestoreError(error, OperationType.GET, path);
+      onError?.(new Error(JSON.stringify(info)));
+    }
+  );
+}
+
+export function subscribeToMyWorkspaceAccess(
+  workspaceId: string,
+  userEmail: string,
+  onUpdate: (entry: WorkspaceAccessEntry | null) => void,
+  onError?: (err: unknown) => void
+): Unsubscribe {
+  const wsId = sanitizeId(workspaceId || SHARED_WORKSPACE_ID, SHARED_WORKSPACE_ID);
+  const accessDocId = emailToAccessDocId(userEmail);
+  if (!accessDocId || accessDocId.length > 128 || !VALID_ID_REGEX.test(accessDocId)) {
+    onUpdate(null);
+    return () => {};
+  }
+  const path = `workspaces/${wsId}/accessList/${accessDocId}`;
+  const ref = doc(db, 'workspaces', wsId, 'accessList', accessDocId);
+
+  return onSnapshot(
+    ref,
+    (snapshot) => {
+      if (!snapshot.exists()) {
+        onUpdate(null);
+        return;
+      }
+      onUpdate(parseAccessEntryDoc(snapshot.id, snapshot.data() as Record<string, unknown>));
+    },
+    (error) => {
+      const info = logFirestoreError(error, OperationType.GET, path);
+      onError?.(new Error(JSON.stringify(info)));
+    }
+  );
+}
+
+export function subscribeToWorkspaceAccessList(
+  workspaceId: string,
+  onUpdate: (entries: WorkspaceAccessEntry[]) => void,
+  onError?: (err: unknown) => void
+): Unsubscribe {
+  const wsId = sanitizeId(workspaceId || SHARED_WORKSPACE_ID, SHARED_WORKSPACE_ID);
+  const path = `workspaces/${wsId}/accessList`;
+  const q = query(collection(db, 'workspaces', wsId, 'accessList'), limit(200));
+
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const entries = snapshot.docs
+        .map((d) => parseAccessEntryDoc(d.id, d.data() as Record<string, unknown>))
+        .sort((a, b) => b.updatedAt - a.updatedAt);
+      onUpdate(entries);
+    },
+    (error) => {
+      const info = logFirestoreError(error, OperationType.LIST, path);
+      onError?.(new Error(JSON.stringify(info)));
+    }
+  );
+}
+
+export function subscribeToWorkspaceMembers(
+  workspaceId: string,
+  onUpdate: (members: WorkspaceMemberEntry[]) => void,
+  onError?: (err: unknown) => void
+): Unsubscribe {
+  const wsId = sanitizeId(workspaceId || SHARED_WORKSPACE_ID, SHARED_WORKSPACE_ID);
+  const path = `workspaces/${wsId}/members`;
+  const q = query(collection(db, 'workspaces', wsId, 'members'), limit(200));
+
+  const roleWeight: Record<UserRole, number> = { manager: 0, lead: 1, viewer: 2 };
+
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const members = snapshot.docs
+        .map((d) => parseMemberDoc(d.id, d.data() as Record<string, unknown>))
+        .sort((a, b) => {
+          if (a.role === 'owner' && b.role !== 'owner') return -1;
+          if (a.role !== 'owner' && b.role === 'owner') return 1;
+          if (roleWeight[a.appRole] !== roleWeight[b.appRole]) {
+            return roleWeight[a.appRole] - roleWeight[b.appRole];
+          }
+          return a.displayName.localeCompare(b.displayName);
+        });
+      onUpdate(members);
+    },
+    (error) => {
+      const info = logFirestoreError(error, OperationType.LIST, path);
+      onError?.(new Error(JSON.stringify(info)));
+    }
+  );
+}
+
+export async function upsertWorkspaceAccessEntry(
+  actorUser: User,
+  workspaceId: string,
+  params: {
+    email: string;
+    displayName?: string;
+    appRole: UserRole;
+    status: WorkspaceAccessStatus;
+    linkedUid?: string;
+  }
+): Promise<WorkspaceAccessEntry> {
+  const wsId = sanitizeId(workspaceId || SHARED_WORKSPACE_ID, SHARED_WORKSPACE_ID);
+  const normalizedEmail = normalizeEmail(params.email);
+
+  if (!normalizedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
+    throw new Error('Masukkan alamat email Google yang valid (contoh: nama@gmail.com).');
+  }
+  if (normalizedEmail.length > 254) {
+    throw new Error('Alamat email terlalu panjang (maksimal 254 karakter).');
+  }
+
+  const accessDocId = emailToAccessDocId(normalizedEmail);
+  if (!accessDocId || accessDocId.length > 128 || !VALID_ID_REGEX.test(accessDocId)) {
+    throw new Error('Format email mengandung karakter yang tidak didukung untuk ID akses.');
+  }
+
+  if (isPrimaryManagerEmail(normalizedEmail) && !isPrimaryManagerEmail(actorUser.email)) {
+    throw new Error('Akun Manager Utama dilindungi dan tidak dapat diubah oleh Manager lain.');
+  }
+
+  const path = `workspaces/${wsId}/accessList/${accessDocId}`;
+  const accessRef = doc(db, 'workspaces', wsId, 'accessList', accessDocId);
+  const actorUid = sanitizeId(actorUser.uid, 'user');
+  const actorName = getActorDisplayName(actorUser);
+  const actorEmail = normalizeEmail(actorUser.email);
+  const cleanDisplayName = params.displayName?.trim()
+    ? clampString(params.displayName, 80)
+    : undefined;
+  const safeRole = parseAppRole(params.appRole, 'viewer');
+  const safeStatus: WorkspaceAccessStatus = params.status === 'revoked' ? 'revoked' : 'active';
+
+  try {
+    const existingSnap = await getDoc(accessRef);
+    let knownLinkedUid = params.linkedUid;
+
+    if (!existingSnap.exists()) {
+      const createPayload: Record<string, unknown> = {
+        email: normalizedEmail,
+        appRole: safeRole,
+        status: safeStatus,
+        addedByUid: actorUid,
+        updatedByName: actorName,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      if (cleanDisplayName) {
+        createPayload.displayName = cleanDisplayName;
+      }
+      if (actorEmail && actorEmail.length >= 3) {
+        createPayload.addedByEmail = clampString(actorEmail, 254);
+      }
+      if (knownLinkedUid && VALID_ID_REGEX.test(knownLinkedUid)) {
+        createPayload.linkedUid = sanitizeId(knownLinkedUid, 'user');
+      }
+      await setDoc(accessRef, createPayload);
+    } else {
+      const prev = existingSnap.data() as Record<string, unknown>;
+      if (!knownLinkedUid && typeof prev.linkedUid === 'string') {
+        knownLinkedUid = prev.linkedUid;
+      }
+      const updatePayload: Record<string, unknown> = {
+        appRole: safeRole,
+        status: safeStatus,
+        updatedByName: actorName,
+        updatedAt: serverTimestamp(),
+      };
+      if (cleanDisplayName) {
+        updatePayload.displayName = cleanDisplayName;
+      } else if ('displayName' in prev) {
+        updatePayload.displayName = deleteField();
+      }
+      await updateDoc(accessRef, updatePayload);
+    }
+
+    // Propagate immediate role / revocation change to active member & presence if linkedUid is known
+    if (knownLinkedUid && VALID_ID_REGEX.test(knownLinkedUid) && knownLinkedUid !== actorUid) {
+      const targetUid = sanitizeId(knownLinkedUid, 'user');
+      const memberRef = doc(db, 'workspaces', wsId, 'members', targetUid);
+      const presenceRef = doc(db, 'workspaces', wsId, 'presence', targetUid);
+      try {
+        const memberSnap = await getDoc(memberRef);
+        if (memberSnap.exists() && memberSnap.data()?.role !== 'owner') {
+          if (safeStatus === 'revoked') {
+            const batch = writeBatch(db);
+            batch.delete(memberRef);
+            batch.delete(presenceRef);
+            await batch.commit();
+          } else {
+            await updateDoc(memberRef, {
+              appRole: safeRole,
+              updatedAt: serverTimestamp(),
+            });
+          }
+        }
+      } catch {
+        // Non-blocking sync to members/presence
+      }
+    }
+
+    return {
+      id: accessDocId,
+      email: normalizedEmail,
+      displayName: cleanDisplayName,
+      appRole: safeRole,
+      status: safeStatus,
+      linkedUid: knownLinkedUid,
+      addedByUid: actorUid,
+      addedByEmail: actorEmail || undefined,
+      updatedByName: actorName,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function removeWorkspaceAccessEntry(
+  workspaceId: string,
+  entry: WorkspaceAccessEntry,
+  actorEmail?: string | null
+): Promise<void> {
+  const wsId = sanitizeId(workspaceId || SHARED_WORKSPACE_ID, SHARED_WORKSPACE_ID);
+  if (isPrimaryManagerEmail(entry.email) && !isPrimaryManagerEmail(actorEmail)) {
+    throw new Error('Akun Manager Utama tidak dapat dihapus dari daftar.');
+  }
+
+  const path = `workspaces/${wsId}/accessList/${entry.id}`;
+  try {
+    await deleteDoc(doc(db, 'workspaces', wsId, 'accessList', entry.id));
+    if (entry.linkedUid && VALID_ID_REGEX.test(entry.linkedUid)) {
+      const memberRef = doc(db, 'workspaces', wsId, 'members', entry.linkedUid);
+      const memberSnap = await getDoc(memberRef).catch(() => null);
+      if (memberSnap?.exists() && memberSnap.data()?.role !== 'owner') {
+        const batch = writeBatch(db);
+        batch.delete(memberRef);
+        batch.delete(doc(db, 'workspaces', wsId, 'presence', entry.linkedUid));
+        await batch.commit().catch(() => {});
+      }
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function updateWorkspaceMemberRole(
+  workspaceId: string,
+  memberUid: string,
+  nextRole: UserRole
+): Promise<void> {
+  const wsId = sanitizeId(workspaceId || SHARED_WORKSPACE_ID, SHARED_WORKSPACE_ID);
+  const uid = sanitizeId(memberUid, 'user');
+  const path = `workspaces/${wsId}/members/${uid}`;
+  try {
+    await updateDoc(doc(db, 'workspaces', wsId, 'members', uid), {
+      appRole: parseAppRole(nextRole, 'viewer'),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function removeWorkspaceMember(
+  workspaceId: string,
+  memberUid: string
+): Promise<void> {
+  const wsId = sanitizeId(workspaceId || SHARED_WORKSPACE_ID, SHARED_WORKSPACE_ID);
+  const uid = sanitizeId(memberUid, 'user');
+  const path = `workspaces/${wsId}/members/${uid}`;
+  try {
+    const batch = writeBatch(db);
+    batch.delete(doc(db, 'workspaces', wsId, 'members', uid));
+    batch.delete(doc(db, 'workspaces', wsId, 'presence', uid));
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function updateWorkspaceAccessMode(
+  workspaceId: string,
+  accessMode: WorkspaceAccessMode
+): Promise<void> {
+  const wsId = sanitizeId(workspaceId || SHARED_WORKSPACE_ID, SHARED_WORKSPACE_ID);
+  const path = `workspaces/${wsId}`;
+  try {
+    await updateDoc(doc(db, 'workspaces', wsId), {
+      accessMode: accessMode === 'restricted' ? 'restricted' : 'open',
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }
 
